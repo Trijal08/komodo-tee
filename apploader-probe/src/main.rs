@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Load a Trusty app (qfs.app, the fingerprint TA) into the TEE via the
+//! apploader, natively over tipc - the app package is handed over as a dma-buf
+//! (shared memory). Then connect to the fingerprint TA to prove it is up.
+//! No bionic, no Android apploader binary, no chroot.
+
+use std::os::fd::AsRawFd;
+use trusty::{dmabuf_with, Channel, TRUSTY_SHARE};
+
+const APPLOADER_PORT: &str = "com.android.trusty.apploader";
+const APPLOADER_CMD_LOAD: u32 = 0;
+const APPLOADER_RESP_BIT: u32 = 1;
+const QFS_PORT: &str = "com.android.trusty.qfs";
+
+fn main() {
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "/usr/lib/komodo-fp/root/vendor/firmware/qfs.app".into());
+    let pkg = std::fs::read(&path).expect("read app package");
+    println!("package {path} = {} bytes", pkg.len());
+
+    // Copy the package into a dma-buf and hand it to the apploader.
+    let dmabuf = dmabuf_with(&pkg).expect("alloc+fill dma-buf");
+    let mut ch = Channel::connect(APPLOADER_PORT).expect("connect to apploader TA");
+
+    let hdr = APPLOADER_CMD_LOAD.to_le_bytes();
+    let req = (pkg.len() as u64).to_le_bytes();
+    ch.send_msg(&[&hdr, &req], &[(dmabuf.as_raw_fd(), TRUSTY_SHARE)])
+        .expect("send load message");
+
+    let mut buf = [0u8; 64];
+    let n = ch.recv(&mut buf).expect("recv response");
+    assert!(n >= 8, "short apploader response");
+    let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    let error = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    println!("apploader resp: cmd={cmd:#x} error={error}");
+    if cmd == (APPLOADER_CMD_LOAD | APPLOADER_RESP_BIT) && error == 0 {
+        println!("qfs.app LOADED natively");
+    } else {
+        println!("load failed (apploader error {error})");
+    }
+
+    match Channel::connect(QFS_PORT) {
+        Ok(_) => println!("CONNECTED to {QFS_PORT} - fingerprint TA reachable natively!"),
+        Err(e) => println!("{QFS_PORT} connect: {e}"),
+    }
+}

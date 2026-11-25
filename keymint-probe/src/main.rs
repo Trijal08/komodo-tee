@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Talk to the Trusty KeyMint TA directly over tipc using the AOSP `kmr-wire`
+//! Drive the Trusty KeyMint TA directly over tipc using the AOSP `kmr-wire`
 //! message types - no binder, no Android HAL service, no chroot.
 //!
-//! This is the proof that the "reuse the AOSP crate over a native tipc
-//! transport" path works: `GetHardwareInfo` is a no-argument KeyMint op, so a
-//! correct name/version in the reply means the CBOR round-trip to the real
-//! secure-world KeyMint succeeded from a native musl binary.
+//! Proves two things natively (musl, all Android userspace stopped):
+//!   1. GetHardwareInfo  - a basic CBOR round-trip to the secure world.
+//!   2. ISharedSecret    - get the shared-secret params and compute the shared
+//!      secret, i.e. establish the auth-token HMAC key the fingerprint TA's
+//!      session needs. On Trusty, KeyMint is the sole participant.
 
 use kmr_wire::keymint::NEXT_MESSAGE_SIGNAL_TRUE;
-use kmr_wire::{AsCborValue, GetHardwareInfoRequest, PerformOpReq, PerformOpResponse, PerformOpRsp};
+use kmr_wire::{
+    AsCborValue, ComputeSharedSecretRequest, GetHardwareInfoRequest,
+    GetSharedSecretParametersRequest, PerformOpReq, PerformOpResponse, PerformOpRsp,
+};
 use trusty::Channel;
 
 const KEYMINT_PORT: &str = "com.android.trusty.keymint";
 
-/// Send one `PerformOpReq` and reassemble the chunked response. Each response
-/// tipc message is `[more_flag_byte][cbor_chunk]` (see kmr_hal::extract_rsp).
+/// Send one `PerformOpReq`, reassemble the chunked `[more_flag][cbor]` reply,
+/// and decode the `PerformOpResponse` wrapper.
 fn execute(ch: &mut Channel, req: PerformOpReq) -> PerformOpResponse {
     let bytes = req.into_vec().expect("encode request");
     ch.send(&bytes).expect("send");
@@ -30,24 +34,64 @@ fn execute(ch: &mut Channel, req: PerformOpReq) -> PerformOpResponse {
             break;
         }
     }
-    PerformOpResponse::from_slice(&full).expect("decode response")
+    let rsp = PerformOpResponse::from_slice(&full).expect("decode response");
+    assert_eq!(rsp.error_code, 0, "KeyMint returned error_code {}", rsp.error_code);
+    rsp
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn main() {
     let mut ch = Channel::connect(KEYMINT_PORT).expect("connect to KeyMint TA");
     println!("connected to {KEYMINT_PORT}");
-    let rsp = execute(
+
+    // 1. Hardware info.
+    match execute(&mut ch, PerformOpReq::DeviceGetHardwareInfo(GetHardwareInfoRequest {})).rsp {
+        Some(PerformOpRsp::DeviceGetHardwareInfo(i)) => println!(
+            "hw: {:?} / {:?}  v{} {:?}",
+            i.ret.key_mint_name, i.ret.key_mint_author_name, i.ret.version_number, i.ret.security_level
+        ),
+        _ => println!("unexpected hardware-info response"),
+    }
+
+    // 2. ISharedSecret: get params, then compute the shared secret.
+    let params = match execute(
         &mut ch,
-        PerformOpReq::DeviceGetHardwareInfo(GetHardwareInfoRequest {}),
-    );
-    if rsp.error_code != 0 {
-        println!("KeyMint returned error_code {}", rsp.error_code);
-        return;
-    }
-    match rsp.rsp {
-        Some(PerformOpRsp::DeviceGetHardwareInfo(info)) => {
-            println!("KeyMint says: {:#?}", info.ret)
+        PerformOpReq::SharedSecretGetSharedSecretParameters(GetSharedSecretParametersRequest {}),
+    )
+    .rsp
+    {
+        Some(PerformOpRsp::SharedSecretGetSharedSecretParameters(r)) => r.ret,
+        _ => {
+            println!("unexpected GetSharedSecretParameters response");
+            return;
         }
-        _ => println!("unexpected or empty response"),
-    }
+    };
+    println!(
+        "shared-secret params: seed {} B, nonce {} B",
+        params.seed.len(),
+        params.nonce.len()
+    );
+
+    let check = match execute(
+        &mut ch,
+        PerformOpReq::SharedSecretComputeSharedSecret(ComputeSharedSecretRequest {
+            params: vec![params],
+        }),
+    )
+    .rsp
+    {
+        Some(PerformOpRsp::SharedSecretComputeSharedSecret(r)) => r.ret,
+        _ => {
+            println!("unexpected ComputeSharedSecret response");
+            return;
+        }
+    };
+    println!(
+        "shared secret AGREED natively - sharing check = {} ({} B)",
+        hex(&check),
+        check.len()
+    );
 }

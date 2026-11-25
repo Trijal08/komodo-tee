@@ -180,3 +180,81 @@ impl Channel {
         Ok(())
     }
 }
+
+/// A dma-buf kept mapped, so the AP can write a command into it and read the
+/// TA's response back out of it (the fingerprint TA's MSFQ command/data rings).
+pub struct DmaBuf {
+    fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl DmaBuf {
+    /// Allocate a zeroed, mapped dma-buf of `len` bytes from the system heap.
+    pub fn alloc(len: usize) -> io::Result<DmaBuf> {
+        let heap = OpenOptions::new().read(true).write(true).open(DMA_HEAP)?;
+        let mut req = DmaHeapAllocData {
+            len: len as u64,
+            fd: 0,
+            fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+            heap_flags: 0,
+        };
+        if unsafe {
+            libc::ioctl(heap.as_raw_fd(), DMA_HEAP_IOCTL_ALLOC as libc::Ioctl, &mut req)
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(req.fd as RawFd) };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let b = DmaBuf { fd, ptr: ptr as *mut u8, len };
+        b.clear();
+        Ok(b)
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&self) {
+        unsafe { std::ptr::write_bytes(self.ptr, 0, self.len) };
+    }
+
+    /// Overwrite the start of the buffer with `data`.
+    pub fn write(&self, data: &[u8]) {
+        let n = data.len().min(self.len);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, n) };
+    }
+
+    /// Read `len` bytes from offset 0.
+    pub fn read(&self, len: usize) -> Vec<u8> {
+        let n = len.min(self.len);
+        let mut v = vec![0u8; n];
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr, v.as_mut_ptr(), n) };
+        v
+    }
+}
+
+impl Drop for DmaBuf {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+    }
+}

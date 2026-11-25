@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["trusty", "keymint-probe", "gatekeeper-probe", "apploader-probe"]
+members = ["trusty", "keymint-probe", "gatekeeper-probe", "apploader-probe", "qfs-probe"]
 
 # kmr-wire declares `kmr-derive = "*"` (crates.io); redirect to the vendored copy.
 [patch.crates-io]

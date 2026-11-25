@@ -8,7 +8,7 @@ IFACE   := iface/include
 
 CFLAGS  := -O2 -Wall -Wno-unused-parameter -D_GNU_SOURCE=1 \
            -DSTORAGEPROXYD_RPMB_UFS_SUPPORT=1 \
-           -I$(PROXY) -I$(AOSP)/libtrusty/include -I$(IFACE) -Ishim -include shim/compat.h
+           -I$(PROXY) -I$(AOSP)/libtrusty/include -I$(IFACE) -Ishim -include shim/compat.h -D'__packed=__attribute__((packed))'
 
 SRCS := $(PROXY)/proxy.c $(PROXY)/ipc.c $(PROXY)/rpmb.c $(PROXY)/storage.c \
         $(AOSP)/libtrusty/trusty.c src/stubs.c

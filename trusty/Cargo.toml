@@ -1,0 +1,17 @@
+[package]
+name = "trusty"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native-Linux client for Trusty IPC (tipc), with no Android/bionic dependency"
+
+[lib]
+name = "trusty"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trusty-probe"
+path = "src/bin/trusty-probe.rs"
+
+[dependencies]
+libc = "0.2.190"

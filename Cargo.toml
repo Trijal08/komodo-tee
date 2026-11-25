@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["trusty", "keymint-probe"]
+
+# kmr-wire declares `kmr-derive = "*"` (crates.io); redirect to the vendored copy.
+[patch.crates-io]
+kmr-derive = { path = "kmr-derive" }

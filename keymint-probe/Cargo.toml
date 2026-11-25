@@ -1,0 +1,9 @@
+[package]
+name = "keymint-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+trusty = { path = "../trusty" }
+kmr-wire = { path = "../kmr-wire" }

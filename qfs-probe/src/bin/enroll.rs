@@ -9,6 +9,8 @@
 
 #[path = "../enrollseq.rs"]
 mod enrollseq;
+#[path = "../gk.rs"]
+mod gk;
 use enrollseq::{C, CAPTURE, COMMIT, PREAMBLE};
 use std::io::{self, Write};
 use trusty::{Channel, DmaBuf, TRUSTY_SHARE};
@@ -78,17 +80,21 @@ impl Qfs {
                 data[off..off + bytes.len()].copy_from_slice(bytes);
             }
         }
+        self.send_raw(&data, c.b1)
+    }
+
+    fn send_raw(&mut self, data: &[u8], b1: u32) -> (i32, Vec<u8>) {
         self.buf0.clear();
-        self.buf0.write(&data);
+        self.buf0.write(data);
         self.buf1.clear();
-        let db = doorbell(self.seq, 0x1000, c.b1);
+        let db = doorbell(self.seq, 0x1000, b1);
         self.ch
             .send_msg(&[&db], &[(self.buf0.raw_fd(), TRUSTY_SHARE), (self.buf1.raw_fd(), TRUSTY_SHARE)])
             .expect("send_msg");
         let mut rb = [0u8; 32];
         let _ = self.ch.recv(&mut rb); // "ABCD" completion
         self.seq += 3;
-        let r = self.buf1.read(c.b1 as usize);
+        let r = self.buf1.read(b1 as usize);
         let st = i32::from_le_bytes(r[0..4].try_into().unwrap());
         (st, r)
     }
@@ -103,23 +109,47 @@ fn main() {
     println!("connected; running enroll preamble ({} cmds)...", PREAMBLE.len());
 
     let mut handle: Option<Vec<u8>> = None;
+    // 0x135 (sub=1) issues the enroll challenge at resp[8..16]; we mint a HAT
+    // over it with the NATIVE Gatekeeper credential and inject the token into
+    // 0x152 ENROLL_BEGIN (HAT at offset 16, version byte stripped = 68 bytes).
+    let mut hat68: Option<Vec<u8>> = None;
+    let hat_off = std::env::var("HAT_OFF").ok().and_then(|s| s.parse().ok()).unwrap_or(16usize);
+    let skip_ver: usize = std::env::var("SKIP_VER").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     for (i, c) in PREAMBLE.iter().enumerate() {
-        let (st, r) = q.send(c, None);
         let id = cid(c);
-        // 0x152 sub=1 fetch carries the minted enrollment handle
-        if id == 0x152 && unhex(c.d)[4] == 1 {
+        let sub = unhex(c.d)[4];
+        let (st, r) = if id == 0x152 && hat68.is_some() {
+            let mut data = unhex(c.d);
+            let h = hat68.as_ref().unwrap();
+            let end = (hat_off + h.len()).min(data.len());
+            data[hat_off..end].copy_from_slice(&h[..end - hat_off]);
+            q.send_raw(&data, c.b1)
+        } else {
+            q.send(c, None)
+        };
+        if matches!(id, 0x135 | 0x152 | 0x12d | 0x144) {
             let nz = r.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-            println!("  #{i} 0x152 ENROLL_BEGIN resp [{nz}B]: {}", hex(&r[..nz.min(96)]));
-            // handle is the 8 bytes following the [status][0]*3 header region
-            if nz >= 24 {
-                handle = Some(r[16..24].to_vec());
+            println!("  #{i:2} {id:#06x} s{sub} st={st:<4} RESP[{nz}B]={}", hex(&r[..nz.min(64)]));
+            if id == 0x135 && sub == 1 && nz >= 16 {
+                let ch_bytes = &r[8..16];
+                let challenge = u64::from_le_bytes(ch_bytes.try_into().unwrap());
+                println!("       challenge = {} ({challenge:#018x})", hex(ch_bytes));
+                match gk::mint_hat(challenge) {
+                    Ok(full) => {
+                        println!("       native HAT minted: {} bytes = {}", full.len(), hex(&full));
+                        hat68 = Some(full[skip_ver..].to_vec());
+                    }
+                    Err(e) => println!("       HAT mint FAILED: {e}"),
+                }
             }
-        }
-        if st != 0 && st != -110 && st != -402 {
+            if id == 0x152 && sub == 1 && st == 0 && nz >= 16 {
+                handle = Some(r[8..16].to_vec());
+            }
+        } else if st != 0 && st != -110 && st != -402 {
             println!("  #{i:2} cmd={id:#06x} status={st}");
         }
     }
-    println!("preamble done. handle = {:?}", handle.as_ref().map(|h| hex(h)));
+    println!("preamble done (hat_off={hat_off}, skip_ver={skip_ver}). handle = {:?}", handle.as_ref().map(|h| hex(h)));
 
     // Capture loop: issue one CAPTURE iteration per finger press, read 0x16f progress.
     println!("\n== CAPTURE LOOP: press+lift your finger; Ctrl-C to stop ==");

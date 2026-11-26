@@ -1,19 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native Gatekeeper HAT minting for the fingerprint enroll. Uses a self-owned
-//! Linux-side credential (NOT the Android user password): we enrol our own
-//! secret into the Gatekeeper TA and verify it against the fingerprint TA's
-//! challenge, yielding a hardware auth token whose HMAC the GK TA signs with the
-//! root key it shares with qfs.app - so qfs.app accepts it, with no Android
-//! coupling whatsoever.
+//! Native Gatekeeper HAT minting for the fingerprint enroll, on an ISOLATED
+//! Linux-side credential.
+//!
+//! SAFETY (learned the hard way): Gatekeeper persists per-user_id state into the
+//! device's real secure storage. user_id 0 is the primary Android user - enrolling
+//! there overwrites the device's lockscreen credential and breaks Android
+//! decryption. So this module:
+//!   * NEVER touches a reserved user_id (0). It claims the least-numbered VACANT
+//!     user_id (1 here), overridable with FP_UID.
+//!   * Enrols EXACTLY ONCE: the password handle is persisted to disk and reused
+//!     on every later run (verify-only), so it can never overwrite an existing
+//!     enrollment. If a handle is already stored, it never enrols again.
+//! The resulting HAT carries that isolated user's secure_user_id - fully
+//! decoupled from Android.
 
+use std::fs;
+use std::path::PathBuf;
 use trusty::Channel;
 
 const GK_PORT: &str = "com.android.trusty.gatekeeper";
 const GK_ENROLL: u32 = 0;
 const GK_VERIFY: u32 = 2;
 const GK_RESP_BIT: u32 = 1;
-/// A fixed Linux-side secret, enrolled once into Gatekeeper for the FP stack.
+/// user_ids this module must never enrol into (0 = primary Android user).
+const RESERVED: &[u32] = &[0];
+/// Fixed Linux-side secret for the FP credential (not a user password).
 const SECRET: &[u8] = b"komodo-fp-native-secret-v1";
+const STATE_DIR: &str = "/var/lib/komodo-fp";
 
 fn put_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
@@ -36,47 +49,87 @@ fn get_sized(b: &[u8], off: &mut usize) -> Vec<u8> {
     *off += n;
     s
 }
-fn call(ch: &mut Channel, cmd: u32, body: &[u8]) -> (u32, Vec<u8>) {
+fn call(ch: &mut Channel, cmd: u32, user_id: u32, body: &[u8]) -> Result<(u32, Vec<u8>), String> {
     let mut msg = Vec::new();
     put_u32(&mut msg, cmd);
     put_u32(&mut msg, 0);
-    put_u32(&mut msg, 0);
+    put_u32(&mut msg, user_id);
     msg.extend_from_slice(body);
-    ch.send(&msg).expect("gk send");
+    ch.send(&msg).map_err(|e| format!("gk send: {e}"))?;
     let mut buf = vec![0u8; 2048];
-    let n = ch.recv(&mut buf).expect("gk recv");
+    let n = ch.recv(&mut buf).map_err(|e| format!("gk recv: {e}"))?;
     let resp = &buf[..n];
     let mut off = 0;
     let rcmd = get_u32(resp, &mut off);
-    assert_eq!(rcmd, cmd | GK_RESP_BIT, "gk resp cmd {rcmd:#x}");
+    if rcmd != cmd | GK_RESP_BIT {
+        return Err(format!("gk resp cmd {rcmd:#x}"));
+    }
     let error = get_u32(resp, &mut off);
     let _uid = get_u32(resp, &mut off);
-    (error, resp[off..].to_vec())
+    Ok((error, resp[off..].to_vec()))
 }
 
-/// Mint a HAT binding `challenge` (the fingerprint TA's enroll challenge).
-/// Returns the raw 69-byte hw_auth_token the GK TA produced.
-pub fn mint_hat(challenge: u64) -> Result<Vec<u8>, String> {
-    let mut ch = Channel::connect(GK_PORT).map_err(|e| format!("connect gk: {e}"))?;
-    // Enrol our secret (idempotent enough: a fresh handle each time is fine).
+/// The least-numbered user_id this FP stack may use: the lowest non-reserved
+/// value, or FP_UID if set. Never returns a reserved id.
+fn fp_uid() -> Result<u32, String> {
+    if let Ok(s) = std::env::var("FP_UID") {
+        let u: u32 = s.parse().map_err(|_| "bad FP_UID".to_string())?;
+        if RESERVED.contains(&u) {
+            return Err(format!("FP_UID {u} is reserved (would clobber Android)"));
+        }
+        return Ok(u);
+    }
+    // least-numbered vacant: the lowest id not in RESERVED (1 here).
+    Ok((1u32..).find(|u| !RESERVED.contains(u)).unwrap())
+}
+
+fn handle_path(uid: u32) -> PathBuf {
+    PathBuf::from(STATE_DIR).join(format!("gk-uid{uid}.handle"))
+}
+
+/// Get our enrollment handle for `uid`, enrolling EXACTLY ONCE. A persisted
+/// handle is reused verbatim (no enroll), so an existing enrollment - ours or
+/// anyone else's - is never overwritten.
+fn get_or_enroll_handle(ch: &mut Channel, uid: u32) -> Result<Vec<u8>, String> {
+    let hp = handle_path(uid);
+    if let Ok(h) = fs::read(&hp) {
+        if !h.is_empty() {
+            return Ok(h); // reuse - never re-enrol
+        }
+    }
+    // First time only: untrusted enrol on this (vacant) uid.
     let mut body = Vec::new();
-    put_sized(&mut body, SECRET);
-    put_sized(&mut body, &[]);
-    put_sized(&mut body, &[]);
-    let (err, rbody) = call(&mut ch, GK_ENROLL, &body);
+    put_sized(&mut body, SECRET); // desired password
+    put_sized(&mut body, &[]); // no current password
+    put_sized(&mut body, &[]); // no current handle
+    let (err, rbody) = call(ch, GK_ENROLL, uid, &body)?;
     if err != 0 {
-        return Err(format!("gk enroll error {err}"));
+        return Err(format!("gk enroll(uid {uid}) error {err}"));
     }
     let mut off = 0;
     let handle = get_sized(&rbody, &mut off);
-    // Verify to get a HAT carrying this challenge.
+    let _ = fs::create_dir_all(STATE_DIR);
+    fs::write(&hp, &handle).map_err(|e| format!("persist handle: {e}"))?;
+    Ok(handle)
+}
+
+/// Mint a HAT binding `challenge`, using the isolated FP credential on the
+/// least-numbered vacant user_id. Safe to call repeatedly: enrols only once.
+pub fn mint_hat(challenge: u64) -> Result<Vec<u8>, String> {
+    let uid = fp_uid()?;
+    if RESERVED.contains(&uid) {
+        return Err("refusing to use a reserved user_id".into());
+    }
+    let mut ch = Channel::connect(GK_PORT).map_err(|e| format!("connect gk: {e}"))?;
+    let handle = get_or_enroll_handle(&mut ch, uid)?;
+    // Verify -> HAT carrying this challenge and uid's secure_user_id.
     let mut body = Vec::new();
     put_u64(&mut body, challenge);
     put_sized(&mut body, &handle);
     put_sized(&mut body, SECRET);
-    let (err, rbody) = call(&mut ch, GK_VERIFY, &body);
+    let (err, rbody) = call(&mut ch, GK_VERIFY, uid, &body)?;
     if err != 0 {
-        return Err(format!("gk verify error {err}"));
+        return Err(format!("gk verify(uid {uid}) error {err}"));
     }
     let mut off = 0;
     Ok(get_sized(&rbody, &mut off))

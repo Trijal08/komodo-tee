@@ -10,8 +10,9 @@
 
 use kmr_wire::keymint::NEXT_MESSAGE_SIGNAL_TRUE;
 use kmr_wire::{
-    AsCborValue, ComputeSharedSecretRequest, GetHardwareInfoRequest,
+    AsCborValue, ComputeSharedSecretRequest, EarlyBootEndedRequest, GetHardwareInfoRequest,
     GetSharedSecretParametersRequest, PerformOpReq, PerformOpResponse, PerformOpRsp,
+    SetHalInfoRequest, SetHalVersionRequest,
 };
 use trusty::Channel;
 
@@ -56,6 +57,24 @@ fn main() {
         _ => println!("unexpected hardware-info response"),
     }
 
+    // 1b. Start-of-day HAL->TA ops the Android keymint HAL sends (captured from
+    // the chroot bridge boot via trustydump); our probe skipped them. These
+    // initialize the TA's HAL/OS state so the gatekeeper auth-token path behaves
+    // like Android's (notably the secure timestamp). Values are the device's.
+    let _ = execute(
+        &mut ch,
+        PerformOpReq::SetHalInfo(SetHalInfoRequest {
+            os_version: 0x29810,         // 170000
+            os_patchlevel: 0x31773,      // 202611 (YYYYMM)
+            vendor_patchlevel: 0x135288d, // 20261005 (YYYYMMDD)
+        }),
+    );
+    let _ = execute(
+        &mut ch,
+        PerformOpReq::SetHalVersion(SetHalVersionRequest { aidl_version: 500 }),
+    );
+    println!("start-of-day: SetHalInfo + SetHalVersion sent");
+
     // 2. ISharedSecret: get params, then compute the shared secret.
     let params = match execute(
         &mut ch,
@@ -94,4 +113,10 @@ fn main() {
         hex(&check),
         check.len()
     );
+
+    // 3. EarlyBootEnded: the HAL signals early boot is over. The chroot bridge
+    // does this; skipping it may leave the TA in an early-boot state that makes
+    // the gatekeeper stamp a live timestamp instead of 0.
+    let _ = execute(&mut ch, PerformOpReq::DeviceEarlyBootEnded(EarlyBootEndedRequest {}));
+    println!("earlyBootEnded sent");
 }

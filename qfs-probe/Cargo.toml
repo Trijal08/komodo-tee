@@ -7,3 +7,4 @@ license = "Apache-2.0"
 [dependencies]
 trusty = { path = "../trusty" }
 libc = "0.2"
+kmr-wire = { path = "../kmr-wire" }

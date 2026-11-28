@@ -14,9 +14,60 @@
 //! The resulting HAT carries that isolated user's secure_user_id - fully
 //! decoupled from Android.
 
+use kmr_wire::keymint::NEXT_MESSAGE_SIGNAL_TRUE;
+use kmr_wire::{
+    AsCborValue, ComputeSharedSecretRequest, GetSharedSecretParametersRequest, PerformOpReq,
+    PerformOpResponse, PerformOpRsp,
+};
 use std::fs;
 use std::path::PathBuf;
 use trusty::Channel;
+
+const KEYMINT_PORT: &str = "com.android.trusty.keymint";
+
+fn km_execute(ch: &mut Channel, req: PerformOpReq) -> Result<PerformOpResponse, String> {
+    let bytes = req.into_vec().map_err(|e| format!("km encode: {e:?}"))?;
+    ch.send(&bytes).map_err(|e| format!("km send: {e}"))?;
+    let mut full = Vec::new();
+    loop {
+        let mut buf = vec![0u8; 4096];
+        let n = ch.recv(&mut buf).map_err(|e| format!("km recv: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let more = buf[0] == NEXT_MESSAGE_SIGNAL_TRUE;
+        full.extend_from_slice(&buf[1..n]);
+        if !more {
+            break;
+        }
+    }
+    PerformOpResponse::from_slice(&full).map_err(|e| format!("km decode: {e:?}"))
+}
+
+/// Re-run ISharedSecret computeSharedSecret to reset the Trusty secure clock to 0
+/// immediately before the gatekeeper verify, so the minted HAT carries timestamp
+/// 0 - the qfs TA validates the enroll HAT's HMAC over ts=0, and our gatekeeper
+/// otherwise stamps (now - last computeSharedSecret). Deterministic: the same
+/// params yield the same auth-token key, so the key is unchanged.
+fn reset_secure_clock() -> Result<(), String> {
+    let mut ch = Channel::connect(KEYMINT_PORT).map_err(|e| format!("connect km: {e}"))?;
+    let params = match km_execute(
+        &mut ch,
+        PerformOpReq::SharedSecretGetSharedSecretParameters(GetSharedSecretParametersRequest {}),
+    )?
+    .rsp
+    {
+        Some(PerformOpRsp::SharedSecretGetSharedSecretParameters(r)) => r.ret,
+        _ => return Err("km getSharedSecretParameters".into()),
+    };
+    km_execute(
+        &mut ch,
+        PerformOpReq::SharedSecretComputeSharedSecret(ComputeSharedSecretRequest {
+            params: vec![params],
+        }),
+    )?;
+    Ok(())
+}
 
 const GK_PORT: &str = "com.android.trusty.gatekeeper";
 const GK_ENROLL: u32 = 0;
@@ -27,6 +78,13 @@ const RESERVED: &[u32] = &[0];
 /// Fixed Linux-side secret for the FP credential (not a user password).
 const SECRET: &[u8] = b"komodo-fp-native-secret-v1";
 const STATE_DIR: &str = "/var/lib/komodo-fp";
+/// The device's /data/vendor_de/0/fpdata enrollment store is bound to the SID
+/// of gatekeeper uid 0x6b6f6d6f ("komo") - the isolated credential the working
+/// chroot enroll uses (captured HAT SID = 0bcb5da418525a53). Reusing its handle
+/// makes verifyEnroll (0x152) ACCEPT our HAT instead of returning -1. This uid
+/// is NOT Android's user 0 - it never touches the lockscreen credential.
+const MAGIC_UID: u32 = 0x6b6f_6d6f;
+const BRIDGE_STATE: &str = "/var/lib/komodo-fp/data/vendor/komodo-fp";
 
 fn put_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
@@ -116,20 +174,42 @@ fn get_or_enroll_handle(ch: &mut Channel, uid: u32) -> Result<Vec<u8>, String> {
 /// Mint a HAT binding `challenge`, using the isolated FP credential on the
 /// least-numbered vacant user_id. Safe to call repeatedly: enrols only once.
 pub fn mint_hat(challenge: u64) -> Result<Vec<u8>, String> {
-    let uid = fp_uid()?;
+    let mut ch = Channel::connect(GK_PORT).map_err(|e| format!("connect gk: {e}"))?;
+    // Prefer the bridge's gatekeeper identity (uid 0x6b6f6d6f): its SID is the
+    // one the /0 enrollment store is bound to, so verifyEnroll accepts the HAT.
+    // Its handle+secret are persisted by the chroot bridge; reuse them verbatim.
+    let bsecret = fs::read(format!("{BRIDGE_STATE}/secret")).ok();
+    let bhandle = fs::read(format!("{BRIDGE_STATE}/gatekeeper-handle")).ok();
+    let (uid, handle, secret) = match (bhandle, bsecret) {
+        (Some(h), Some(s)) if !h.is_empty() && !s.is_empty() => {
+            eprintln!("gk: using bridge credential uid {MAGIC_UID:#x} (SID bound to /0 store)");
+            (MAGIC_UID, h, s)
+        }
+        _ => {
+            // Fall back to the self-owned isolated credential (least-vacant uid).
+            let uid = fp_uid()?;
+            let h = get_or_enroll_handle(&mut ch, uid)?;
+            (uid, h, SECRET.to_vec())
+        }
+    };
     if RESERVED.contains(&uid) {
         return Err("refusing to use a reserved user_id".into());
     }
-    let mut ch = Channel::connect(GK_PORT).map_err(|e| format!("connect gk: {e}"))?;
-    let handle = get_or_enroll_handle(&mut ch, uid)?;
     // Verify -> HAT carrying this challenge and uid's secure_user_id.
     let mut body = Vec::new();
     put_u64(&mut body, challenge);
     put_sized(&mut body, &handle);
-    put_sized(&mut body, SECRET);
+    put_sized(&mut body, &secret);
+    // Opt-in: re-run computeSharedSecret right before verify (does NOT zero the
+    // HAT ts in practice - kept behind a flag for further secure-clock probing).
+    if std::env::var("GK_CLOCK_RESET").is_ok() {
+        if let Err(e) = reset_secure_clock() {
+            eprintln!("gk: secure-clock reset failed (continuing): {e}");
+        }
+    }
     let (err, rbody) = call(&mut ch, GK_VERIFY, uid, &body)?;
     if err != 0 {
-        return Err(format!("gk verify(uid {uid}) error {err}"));
+        return Err(format!("gk verify(uid {uid:#x}) error {err}"));
     }
     let mut off = 0;
     Ok(get_sized(&rbody, &mut off))

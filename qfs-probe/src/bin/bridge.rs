@@ -9,7 +9,7 @@
 //!      MATCH <id> | NOMATCH | LIST [<id>...] | DELETED <id>
 //!      OK | ERROR <code>   (5: canceled, 2: unable to process)
 //!
-//! Each request runs the `enroll` tool once (it owns the qfs.app session for
+//! Each request runs the `enroll` tool (it owns the qfs.app session for
 //! its lifetime) and translates its output. qfs.app takes a single client, so
 //! requests are strictly sequential; CANCEL or a client hang-up terminates the
 //! running tool.
@@ -31,26 +31,16 @@ fn env_or(key: &str, default: &str) -> String {
 
 struct Config {
     dir: PathBuf,
-    enroll_seq: String,
-    identify_seq: String,
     sensor: String,
 }
 
 impl Config {
     fn load() -> Config {
+        // the enroll tool computes its own TA bring-up (bringup.rs): nothing to point
+        // it at besides its directory
         let dir = PathBuf::from(env_or("KOMODO_FP_DIR", "/usr/lib/komodo-fp-native"));
-        let enroll_seq = env_or(
-            "KOMODO_FP_ENROLL_SEQ",
-            &dir.join("chroot-preamble.seq").to_string_lossy(),
-        );
-        let identify_seq = env_or(
-            "KOMODO_FP_IDENTIFY_SEQ",
-            &dir.join("identify-preamble.seq").to_string_lossy(),
-        );
         Config {
             dir,
-            enroll_seq,
-            identify_seq,
             // only informational for tee-fprintd (it waits for READY, ignores the
             // values); centre of the UDFPS area in panel pixels as seen in captures
             sensor: env_or("KOMODO_FP_SENSOR", "700 2280 100"),
@@ -64,7 +54,6 @@ impl Config {
     fn tool_io(&self, envs: &[(&str, String)], piped_stdin: bool) -> io::Result<Child> {
         let mut cmd = Command::new(self.dir.join("enroll"));
         cmd.current_dir(&self.dir)
-            .env("REPLAY_GAPCAP", "40")
             .env("RETRY_N", "1")
             .env("ASYNC_CAP", "1")
             .env("CBGE_WAIT", "2")
@@ -233,7 +222,6 @@ fn run_auth(cfg: &Config, client: &mut Client, warm: &mut Option<Warm>) -> io::R
     if !reused {
         warm_quit(warm);
         let envs: Vec<(&str, String)> = vec![
-            ("REPLAY_SEQ", cfg.identify_seq.clone()),
             ("IDENTIFY", "1".into()),
             ("IDENT_SERVE", "1".into()),
             ("IDENT_FAILS", env_or("KOMODO_FP_IDENT_FAILS", "2")),
@@ -349,22 +337,17 @@ fn run_auth(cfg: &Config, client: &mut Client, warm: &mut Option<Warm>) -> io::R
 /// Run one request to completion. Ok(false) when the client went away.
 fn run(cfg: &Config, client: &mut Client, op: Op) -> io::Result<bool> {
     let envs: Vec<(&str, String)> = match &op {
-        Op::Enroll => vec![("REPLAY_SEQ", cfg.enroll_seq.clone()), ("FRAMES", "100000".into())],
+        Op::Enroll => vec![("FRAMES", "100000".into())],
         Op::Auth => vec![
-            ("REPLAY_SEQ", cfg.identify_seq.clone()),
             ("IDENTIFY", "1".into()),
             ("IDENT_FAILS", env_or("KOMODO_FP_IDENT_FAILS", "2")),
             ("IDENT_FRAMES", "100000".into()),
             ("FRAMES", "100000".into()),
         ],
         Op::List => vec![
-            ("REPLAY_SEQ", cfg.enroll_seq.clone()),
-            ("REPLAY_MAX", "570".into()),
             ("MGR", "list".into()),
         ],
         Op::Delete(id) => vec![
-            ("REPLAY_SEQ", cfg.enroll_seq.clone()),
-            ("REPLAY_MAX", "570".into()),
             ("MGR", format!("delete:{id}")),
         ],
     };

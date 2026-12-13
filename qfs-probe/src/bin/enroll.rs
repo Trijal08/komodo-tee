@@ -11,6 +11,8 @@
 mod enrollseq;
 #[path = "../qbt.rs"]
 mod qbt;
+#[path = "../bringup.rs"]
+mod bringup;
 use enrollseq::{C, CAPTURE, COMMIT, PREAMBLE};
 use std::io;
 use trusty::{Channel, DmaBuf, TRUSTY_SHARE};
@@ -979,45 +981,76 @@ fn main() {
     // LAST one minted before the captures (most likely binding). Persisted on commit to
     // $KOMODO_FP_STATE/enrolled-fingers so MGR=delete:<id> has something to target.
     let mut minted_finger: Option<String> = None;
-    let replaying = std::env::var("REPLAY_SEQ").is_ok();
-    if replaying {
-        let path = std::env::var("REPLAY_SEQ").unwrap();
-        let data = std::fs::read(&path).expect("read REPLAY_SEQ");
+    // ### BRING-UP: computed by bringup.rs (the stock HAL's QfpCommand requests with
+    // live timestamps / wall clock and real poll loops). REPLAY_SEQ=<file> instead
+    // replays a captured .seq recording ([u32 gap_ms][u16 len][bytes] records), for
+    // debugging only. INIT=enroll|identify|mgr picks the builder sequence (default
+    // from the mode: IDENTIFY -> identify, MGR -> mgr, else enroll).
+    let replay_file = std::env::var("REPLAY_SEQ").ok();
+    let replaying = true; // the bring-up below always runs (builders or REPLAY_SEQ)
+    {
         let gapcap: u64 = std::env::var("REPLAY_GAPCAP").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
-        let mut off = 0usize;
+        let init_gap: u64 = std::env::var("INIT_GAP_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        let poll_gap: u64 = std::env::var("INIT_POLL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
         let mut n = 0u32;
-        // REPLAY_MAX: stop after N commands (e.g. 570 = the pure init of
-        // chroot-preamble.seq, before its CBGE + enroll-begin), for MGR mode.
         let replay_verbose = std::env::var("REPLAY_VERBOSE").is_ok();
         let full_polls = std::env::var("REPLAY_FULL_POLLS").is_ok();
         let mut last_setpath_ok = false;
         let mut last_cmd: Vec<u8> = Vec::new();
         let mut skipped_polls = 0u32;
         let rmax: u32 = std::env::var("REPLAY_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(u32::MAX);
-        while off + 6 <= data.len() && n < rmax {
-            let gap = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as u64;
-            let len = u16::from_le_bytes(data[off + 4..off + 6].try_into().unwrap()) as usize;
-            off += 6;
-            if off + len > data.len() || len < 4 {
-                break;
+        let steps: Vec<(u64, bringup::Step)> = if let Some(path) = &replay_file {
+            let data = std::fs::read(path).expect("read REPLAY_SEQ");
+            let mut v = Vec::new();
+            let mut off = 0usize;
+            while off + 6 <= data.len() && (v.len() as u32) < rmax {
+                let gap = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as u64;
+                let len = u16::from_le_bytes(data[off + 4..off + 6].try_into().unwrap()) as usize;
+                off += 6;
+                if off + len > data.len() || len < 4 {
+                    break;
+                }
+                v.push((gap.min(gapcap), bringup::Step { name: "replay", cmd: data[off..off + len].to_vec(), poll: bringup::Poll::Once }));
+                off += len;
             }
-            let cmd = data[off..off + len].to_vec();
-            off += len;
+            println!("  bring-up: replaying {} recorded commands from {path}", v.len());
+            v
+        } else {
+            let mode = std::env::var("INIT").unwrap_or_else(|_| {
+                if std::env::var("IDENTIFY").is_ok() { "identify".into() }
+                else if std::env::var("MGR").is_ok() { "mgr".into() }
+                else { "enroll".into() }
+            });
+            let cycles: u32 = std::env::var("INIT_CAL_CYCLES").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let seq = match mode.as_str() {
+                "identify" => bringup::identify(cycles),
+                "mgr" => bringup::enroll(true),
+                _ => bringup::enroll(false),
+            };
+            println!("  bring-up: {} computed steps ({mode})", seq.len());
+            seq.into_iter().map(|st| (init_gap, st)).collect()
+        };
+        for (gap, step) in steps {
+            let cmd = step.cmd.clone();
+            let len = cmd.len();
             let cid_ = u32::from_le_bytes([cmd[0], cmd[1], cmd[2], cmd[3]]);
             let sub_ = if len > 4 { cmd[4] } else { 0 };
+            let mut sends = 0u32;
+            loop {
             // ADAPTIVE setPath poll: the capture repeats the identical setPath.1 poll
             // 541x (~30 s in the chroot, a timeout-bound wait), but on-device trace
             // shows EVERY poll returns st=0/empty from the FIRST one — the remaining
             // ~540 cost ~247 ms each (~2 min of startup). Once a setPath.1 poll has
             // returned 0, skip further identical ones. REPLAY_FULL_POLLS=1 restores
             // the full captured hammer.
-            if !full_polls && cid_ == 0x154 && sub_ == 1 && last_setpath_ok && cmd == last_cmd {
+            if replay_file.is_some() && !full_polls && cid_ == 0x154 && sub_ == 1 && last_setpath_ok && cmd == last_cmd {
                 skipped_polls += 1;
                 n += 1;
-                continue;
+                break;
             }
             if n > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(gap.min(gapcap)));
+                let wait = if sends == 0 { gap } else { poll_gap };
+                std::thread::sleep(std::time::Duration::from_millis(wait));
             }
             // The ONLY genuinely-dynamic command: 0x152 verifyEnroll carries a HAT bound
             // to THIS session's fresh 0x135 challenge. The dump's stale HAT -> -1. Patch
@@ -1093,8 +1126,23 @@ fn main() {
                 println!("  REPLAY #{n} cmd={cid_:#06x}.{sub_} st={st}");
             }
             n += 1;
+            sends += 1;
+            let again = match step.poll {
+                bringup::Poll::Once => false,
+                bringup::Poll::UntilOk(max) => st != 0 && sends < max,
+                bringup::Poll::WhileOk(max) => st == 0 && sends < max,
+            };
+            if !again {
+                if sends > 1 || !matches!(step.poll, bringup::Poll::Once) {
+                    if replay_verbose || sends > 1 {
+                        println!("  STEP {:<34} sent x{sends} -> st={st}", step.name);
+                    }
+                }
+                break;
+            }
+            }
         }
-        println!("  REPLAY done: {n} commands ({skipped_polls} redundant setPath.1 polls skipped; cap {gapcap}ms)");
+        println!("  REPLAY done: {n} commands ({skipped_polls} redundant setPath.1 polls skipped)");
         if let Some(id) = &minted_finger {
             println!("  enrollBegin minted finger id {id:?} (recorded on commit)");
         }

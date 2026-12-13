@@ -1121,6 +1121,17 @@ fn main() {
             c[8..8 + user.len().min(36)].copy_from_slice(&user.as_bytes()[..user.len().min(36)]);
             let (s2, s1, r) = mgr_two_phase(q, c);
             mgr_dump(&format!("enumEnrollments(0x155) [enrollee {user:?} @8]"), s2, s1, &r);
+            // retrieveEnrollee = 0x145 (QfpCommand::retrieveEnrolleeVer): [cmd][phase]
+            // [enrollee char[37] @8], 51 B as the stock HAL sends it; reply = status/phase
+            // + enroll_record (136 B @8) for that enrollee.
+            let mut c = vec![0u8; 51];
+            c[0..4].copy_from_slice(&0x145u32.to_le_bytes());
+            c[8..8 + user.len().min(36)].copy_from_slice(&user.as_bytes()[..user.len().min(36)]);
+            let (s2, s1, r) = mgr_two_phase(q, c);
+            mgr_dump(&format!("retrieveEnrollee(0x145) [{user:?}] -> enroll_record"), s2, s1, &r);
+            for (i, row) in r.chunks(32).enumerate() {
+                println!("      @{:3} {}", i * 32, hex(row));
+            }
             let reg = trusty::gatekeeper::state_dir().join("enrolled-fingers");
             match std::fs::read_to_string(&reg) {
                 Ok(t) => println!("  local finger registry ({}), id/epoch/user:\n{}", reg.display(), t.trim_end()),
@@ -1799,12 +1810,37 @@ fn main() {
             let nz1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
             println!("r{round:4} IDENT ({x},{y}) 0x12c s2={i2} [{nz2}B]={}", hex(&r2[..nz2.min(48)]));
             println!("       0x12c s1={i1} [{nz1}B]");
-            // full match_response, 32 B/row with offsets, for diffing enrolled vs
-            // non-enrolled fingers (match flag / finger-id / HAT live in here)
-            for o in (0..nz1).step_by(32) {
-                let e = (o + 32).min(nz1);
-                if r1[o..e].iter().any(|&b| b != 0) {
-                    println!("         @{o:3} {}", hex(&r1[o..e]));
+            if std::env::var("IDENT_DUMP").is_ok() {
+                for o in (0..nz1).step_by(32) {
+                    let e = (o + 32).min(nz1);
+                    if r1[o..e].iter().any(|&b| b != 0) {
+                        println!("         @{o:3} {}", hex(&r1[o..e]));
+                    }
+                }
+            }
+            // match_response = reply[8..400] (QfpCommand::identifyCaptureVer memcpy 0x188):
+            // @0 i32 status (QfpThreadService status map: 1 SUCCESS, -1 FAILURE = no
+            // match, -3 LOW_COVERAGE, -16 HOLD_FINGER_ON_SENSOR, -100 FALSE_TOUCH ...),
+            // @4 enrollee char[37], @41 finger id char[16]. Device-verified 2026-12-13:
+            // enrolled finger "13" -> status 1 / "0" / "13", 1008 B reply (auth token).
+            let mut matched: Option<(String, String)> = None;
+            for (tag, r) in [("s2", &r2), ("s1", &r1)] {
+                if r.len() < 12 { continue; }
+                let st = i32::from_le_bytes([r[8], r[9], r[10], r[11]]);
+                let cstr = |a: usize, n: usize| -> String {
+                    r.get(a..(a + n).min(r.len())).unwrap_or(&[]).iter().take_while(|&&c| c != 0).map(|&c| c as char).collect()
+                };
+                let (user, finger) = (cstr(12, 37), cstr(49, 16));
+                println!("       {tag}: {} (status {st}){}", qfp_status_name(st),
+                    if st == 1 { format!(" user={user:?} finger={finger:?}") } else { String::new() });
+                if st == 1 && matched.is_none() { matched = Some((user, finger)); }
+            }
+            if let Some((user, finger)) = matched {
+                println!("\n*** MATCH: user {user:?} finger {finger:?} ***");
+                if std::env::var("IDENT_CONTINUE").is_err() {
+                    // exit status is the verdict: 0 = matched (usable by a PAM/unlock
+                    // wrapper), 1 = gave up without a match
+                    std::process::exit(0);
                 }
             }
             ident_n += 1;
@@ -1913,8 +1949,8 @@ fn main() {
         println!("r{round:4}: finger=({x},{y}) st={state} cap={cst} {tag} prog={prog} good={good}");
     }
     if identify {
-        println!("\n=== IDENTIFY done (match_response per frame in the 0x12c dumps above; no enroll finalize) ===");
-        return;
+        println!("\n=== IDENTIFY done: no match ===");
+        std::process::exit(1);
     }
     println!("\ncaptured good={good} frames -> finalize (chroot: armCap + 0x16f + commit)");
 
@@ -2016,4 +2052,31 @@ fn mgr_dump(tag: &str, s2: i32, s1: i32, r: &[u8]) {
         .collect();
     println!("  {tag}: s2={s2} s1={s1} resp[{nz}B]={}", hex(&r[..nz.min(256)]));
     println!("      ascii: {asc}");
+}
+
+/// QfpThreadService status map, emulated out of libqfp-service.so's static initializer.
+fn qfp_status_name(st: i32) -> &'static str {
+    match st {
+        1 => "SUCCESS",
+        -1 => "FAILURE (no match)",
+        2 => "ENROLLMENT_PARTIAL",
+        -2 => "NO_FINGER_DETECTED",
+        -3 => "LOW_COVERAGE",
+        -5 => "LOW_QUALITY",
+        -6 => "DIRTY_SURFACE",
+        -11 => "FILTERED_LOW_QUALITY",
+        -12 => "LIVENESS_FAILURE",
+        -14 => "MOVE_FINGER",
+        -15 => "LIFT_FINGER",
+        -16 => "HOLD_FINGER_ON_SENSOR",
+        -17 => "FINGERPRINT_EXISTS",
+        -18 => "ENROLL_CAPTURE_COMPLETE",
+        -19 => "FINGER_DETECTED",
+        -20 => "FINGER_REMOVED",
+        -21 => "ENROLL_DIFFICULT",
+        -22 => "FINGER_EXISTS",
+        -100 => "ERR_FALSE_TOUCH",
+        0 => "UNABLE_TO_PROCESS",
+        _ => "?",
+    }
 }

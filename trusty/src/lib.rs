@@ -16,6 +16,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
+pub mod gatekeeper;
+
 /// The first (and usually only) Trusty IPC device the kernel exposes.
 pub const DEFAULT_DEVICE: &str = "/dev/trusty-ipc-dev0";
 

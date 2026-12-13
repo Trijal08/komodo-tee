@@ -9,8 +9,6 @@
 
 #[path = "../enrollseq.rs"]
 mod enrollseq;
-#[path = "../gk.rs"]
-mod gk;
 #[path = "../qbt.rs"]
 mod qbt;
 use enrollseq::{C, CAPTURE, COMMIT, PREAMBLE};
@@ -1025,7 +1023,7 @@ fn main() {
                     if challenge_handle.is_none() {
                         challenge_handle = Some(ch_bytes.to_vec());
                     }
-                    match gk::mint_hat(challenge) {
+                    match trusty::gatekeeper::mint_hat(challenge) {
                         Ok(full) => {
                             if sid.is_none() && full.len() >= 17 {
                                 sid = Some(full[9..17].to_vec());
@@ -1279,7 +1277,7 @@ fn main() {
                 if challenge_handle.is_none() {
                     challenge_handle = Some(ch_bytes.to_vec());
                 }
-                match gk::mint_hat(challenge) {
+                match trusty::gatekeeper::mint_hat(challenge) {
                     Ok(full) => {
                         println!("       native HAT minted: {} bytes = {}", full.len(), hex(&full));
                         if sid.is_none() && full.len() >= 17 {

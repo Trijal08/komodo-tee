@@ -149,7 +149,6 @@ dependencies = [
 name = "qfs-probe"
 version = "0.1.0"
 dependencies = [
- "kmr-wire",
  "libc",
  "trusty",
 ]

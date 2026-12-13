@@ -1132,6 +1132,8 @@ fn main() {
             for (i, row) in r.chunks(32).enumerate() {
                 println!("      @{:3} {}", i * 32, hex(row));
             }
+            // machine-readable: the TA's persisted finger ids for this enrollee
+            println!("FINGERS {}", enrolled_fingers(q, &user).join(" "));
             let reg = trusty::gatekeeper::state_dir().join("enrolled-fingers");
             match std::fs::read_to_string(&reg) {
                 Ok(t) => println!("  local finger registry ({}), id/epoch/user:\n{}", reg.display(), t.trim_end()),
@@ -1181,18 +1183,28 @@ fn main() {
                 let fid = &o["delete:".len()..];
                 if fid.is_empty() || fid.len() > 15 || user.len() > 36 {
                     println!("MGR delete: bad finger id {fid:?} (1-15 chars) or user {user:?}");
-                } else {
-                    println!("MGR: before delete:");
-                    list(&q);
-                    let mut c = vec![0u8; 64];
-                    c[0..4].copy_from_slice(&0x147u32.to_le_bytes());
-                    c[8..8 + user.len()].copy_from_slice(user.as_bytes());
-                    c[45..45 + fid.len()].copy_from_slice(fid.as_bytes());
-                    let (s2, s1, r) = mgr_two_phase(&q, c);
-                    mgr_dump(&format!("deleteFinger(0x147) user={user} finger={fid}"), s2, s1, &r);
-                    println!("MGR: after delete:");
-                    list(&q);
+                    std::process::exit(2);
                 }
+                let before = enrolled_fingers(&q, &user);
+                if !before.iter().any(|f| f == fid) {
+                    println!("MGR delete: finger {fid:?} not enrolled for {user:?} (have {before:?})");
+                    std::process::exit(1);
+                }
+                // deleteFinger 0x147 (QfpCommand::deleteFingerVer): 64 B,
+                // [cmd][phase][enrollee char[37] @8][finger char[16] @45]
+                let mut c = vec![0u8; 64];
+                c[0..4].copy_from_slice(&0x147u32.to_le_bytes());
+                c[8..8 + user.len()].copy_from_slice(user.as_bytes());
+                c[45..45 + fid.len()].copy_from_slice(fid.as_bytes());
+                let (s2, s1, r) = mgr_two_phase(&q, c);
+                mgr_dump(&format!("deleteFinger(0x147) user={user} finger={fid}"), s2, s1, &r);
+                let after = enrolled_fingers(&q, &user);
+                println!("  fingers: before {before:?} -> after {after:?}");
+                if after.iter().any(|f| f == fid) {
+                    println!("MGR delete: finger {fid:?} still present");
+                    std::process::exit(1);
+                }
+                println!("DELETED {fid}");
             }
             other => println!("MGR: unknown op {other:?} (list | delete:<id> | deleteall)"),
         }
@@ -1720,7 +1732,7 @@ fn main() {
     // SAME proven qbt_fd path as enroll, and after each frame poll 0x15e (the match query).
     let identify = std::env::var("IDENTIFY").is_ok();
     // target = percent-done (the TA's enroll progress reaches ~95-100 at completion).
-    let target: u32 = std::env::var("WANT_GOOD").ok().and_then(|s| s.parse().ok()).unwrap_or(if identify { 250 } else { 95 });
+    let target: u32 = std::env::var("WANT_GOOD").ok().and_then(|s| s.parse().ok()).unwrap_or(if identify { 250 } else { 100 });
     let max_rounds: u32 = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(4000);
     // Preamble + pre-challenge CBGE build are done: now let the servicer serve the TA's
     // IPC-retrieval requests between captures (it stayed doorbell-ack-only until here).
@@ -1742,6 +1754,7 @@ fn main() {
     let mut good = 0u32;
     let mut round = 0u32;
     let mut ident_n = 0u32;
+    let mut ident_fails = 0u32;
     while good < target && round < max_rounds {
         round += 1;
         // Hold a PM wakelock so the AP stays awake through the TA's secure
@@ -1835,6 +1848,10 @@ fn main() {
                     if st == 1 { format!(" user={user:?} finger={finger:?}") } else { String::new() });
                 if st == 1 && matched.is_none() { matched = Some((user, finger)); }
             }
+            let st1 = if r1.len() >= 12 { i32::from_le_bytes([r1[8], r1[9], r1[10], r1[11]]) } else { 0 };
+            if st1 == -1 && matched.is_none() {
+                ident_fails += 1;
+            }
             if let Some((user, finger)) = matched {
                 println!("\n*** MATCH: user {user:?} finger {finger:?} ***");
                 if std::env::var("IDENT_CONTINUE").is_err() {
@@ -1845,7 +1862,10 @@ fn main() {
             }
             ident_n += 1;
             let ident_max: u32 = std::env::var("IDENT_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
-            if ident_n >= ident_max {
+            // IDENT_FAILS=n: give up after n definitive no-match verdicts (-1), not
+            // counting frames that never reached the matcher (low coverage etc.)
+            let fails_max: u32 = std::env::var("IDENT_FAILS").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+            if ident_n >= ident_max || ident_fails >= fails_max {
                 println!("\n=== IDENTIFY: {ident_n} frames captured ===");
                 break;
             }
@@ -1895,7 +1915,16 @@ fn main() {
             let pfnz = pfr.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
             // acquisition can show up in the 0x142 reply (cresp[8]==0x02) OR in a real
             // 0x139 event now that we waited for the frame. Track both.
-            let cacq = cresp.len() >= 11 && cresp[8] == 0x02;
+            // @8 is the capture status byte: 0x02 = ENROLLMENT_PARTIAL (accepted, more
+            // needed); the frame that completes the enrollment is expected to report
+            // SUCCESS (0x01) or ENROLL_CAPTURE_COMPLETE (-18 = 0xee) instead — count it,
+            // and treat it as 100% (progress was only ever seen in 5% steps up to 95).
+            let ccomplete = cresp.len() >= 11 && (cresp[8] == 0x01 || cresp[8] == 0xee);
+            if ccomplete {
+                println!("    capture reports enrollment COMPLETE (status byte {:#04x}, prog {})", cresp[8], cresp[10]);
+                good = 100;
+            }
+            let cacq = cresp.len() >= 11 && (cresp[8] == 0x02 || ccomplete);
             let eacq = e4s == 0 && e4nz > 8 && e4r.get(8) == Some(&0x02);
             let prog = if cresp.len() >= 11 { cresp[10] as u32 } else { 0 };
             if (cacq || eacq) && prog > good && prog <= 100 { good = prog; }
@@ -1940,7 +1969,12 @@ fn main() {
         // captured with NO fingerprint features (bad acoustic baseline). We track the
         // max percent-done and finish near 100.
         let _ = pst;
-        let acq = cresp.len() >= 11 && cresp[8] == 0x02;
+        let complete = cresp.len() >= 11 && (cresp[8] == 0x01 || cresp[8] == 0xee);
+        if complete {
+            println!("    capture reports enrollment COMPLETE (status byte {:#04x}, prog {})", cresp[8], cresp[10]);
+            good = 100;
+        }
+        let acq = cresp.len() >= 11 && (cresp[8] == 0x02 || complete);
         let prog = if cresp.len() >= 11 { cresp[10] as u32 } else { 0 };
         if acq && prog > good && prog <= 100 {
             good = prog;
@@ -1952,74 +1986,82 @@ fn main() {
         println!("\n=== IDENTIFY done: no match ===");
         std::process::exit(1);
     }
-    println!("\ncaptured good={good} frames -> finalize (chroot: armCap + 0x16f + commit)");
+    println!("\ncaptured good={good} frames -> finalize");
 
-    // Chroot finalize (cbge-full.bin idx47-52, right after the last enrollBegin burst):
-    // armCap(0x144.s2+s1) -> 0x16f(s2+s1) -> commit(0x136 with handle). NO buildTemplate
-    // (0x143) and NO 0x158 — those were MY additions; 0x143 returns -160 and falsely
-    // blocked completion even though the commit succeeds. The commit 0x136.s1 carries the
-    // real status.
-    let mut ac2 = unhex("4401000002000000ffff");
-    let acn = ac2.len();
-    ac2[acn - 2..acn].copy_from_slice(&tok().to_le_bytes());
-    let (ac2st, _) = q.lock().unwrap().send_raw(&ac2, 0x1000);
-    let (ac1st, _) = q.lock().unwrap().send_raw(&unhex("4401000001"), 0x1000);
-    let mut pg2 = unhex("6f0100000200000001000000000000000000");
-    let pgn = pg2.len();
-    pg2[pgn - 2..pgn].copy_from_slice(&tok().to_le_bytes());
-    let (pg2st, _) = q.lock().unwrap().send_raw(&pg2, 0x1000);
-    let (pg1st, _) = q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x1000);
-    println!("  armCap s2={ac2st}/s1={ac1st}  0x16f s2={pg2st}/s1={pg1st}");
-    let built = 0i32; // no buildTemplate in the chroot finalize
-
-    // --- commit: 0x136.s2 (challenge) then 0x136.s1 ---
+    // Finalize, per the stock HAL (QfpThreadEnroll::execute, libqfp-service.so):
+    //   complete  -> enrollCommitVer(sid) = 0x143 [cmd][ver][u64 secure user id]
+    //                [u64 uptime-ms] (24 B, 12 B reply), log "commit result %d";
+    //   otherwise -> enrollCancel 0x144.
+    // then the framework revokes the challenge: revokeChallenge 0x136.
+    // History: the finalize used to be the chroot capture 0x144 -> 0x16f -> 0x136, i.e.
+    // enrollCancel + getAdditionalLogging + revokeChallenge — the stock path for an
+    // enrollment that did NOT complete. It "succeeded" (0x136 = revoke returns 0) and
+    // nothing was ever persisted: retrieveEnrollee 0x145 kept listing only the old
+    // chroot-era finger.
+    let fingers_before = enrolled_fingers(&q, "0");
+    let complete = good >= 100;
+    let mut committed = false;
+    if complete {
+        let mut c = Vec::with_capacity(24);
+        // The u64 is QfpThreadEnroll's copy of the enroll HAT at +0x10 (verifyAndEnroll
+        // memcpys the 0x50-byte aligned auth_token to thread+0x40; execute passes
+        // [thread+0x50]). In that layout +0x10 is user_id, the secure user id: the
+        // stock verifyEnroll 0x152 capture carries the same struct at @8 with the SID
+        // 0000000000000000 at @24. So the template is committed to the SID.
+        let mut sid8 = [0u8; 8];
+        if sidv.len() >= 8 {
+            sid8.copy_from_slice(&sidv[..8]);
+        }
+        c.extend_from_slice(&0x143u32.to_le_bytes());
+        c.extend_from_slice(&2u32.to_le_bytes());
+        c.extend_from_slice(&sid8);
+        c.extend_from_slice(&uptime_ms().to_le_bytes());
+        let (cs2, cs1, cr) = mgr_two_phase(&q, c);
+        println!("  enrollCommit 0x143: s2={cs2} s1={cs1} reply={}  (sid {})", hex(&cr), hex(&sid8));
+        committed = cs1 == 0 || (cs2 == 0 && cs1 == -402);
+    } else {
+        println!("  enrollment not complete (progress {good}/100) -> enrollCancel");
+    }
+    if !committed {
+        let mut c = unhex("4401000002000000ffff");
+        let n = c.len();
+        c[n - 2..n].copy_from_slice(&tok().to_le_bytes());
+        let (c2, _) = q.lock().unwrap().send_raw(&c, 0x1000);
+        let (c1, _) = q.lock().unwrap().send_raw(&unhex("4401000001"), 0x1000);
+        println!("  enrollCancel 0x144: s2={c2} s1={c1}");
+    }
+    // revokeChallenge 0x136 [cmd][ver][u64 challenge][token]
     let mut m2 = Vec::new();
     m2.extend_from_slice(&0x136u32.to_le_bytes());
     m2.extend_from_slice(&2u32.to_le_bytes());
     m2.extend_from_slice(&chv[..8]);
     m2.extend_from_slice(&tok().to_le_bytes());
     m2.push(0x01);
-    let (ms2, _) = q.lock().unwrap().send_raw(&m2, 0x1000);
+    let (rs2, _) = q.lock().unwrap().send_raw(&m2, 0x1000);
     let mut m1 = Vec::new();
     m1.extend_from_slice(&0x136u32.to_le_bytes());
     m1.extend_from_slice(&1u32.to_le_bytes());
     m1.extend_from_slice(&chv[..8]);
-    let (ms1, _) = q.lock().unwrap().send_raw(&m1, 0x1000);
-    println!("  0x136 COMMIT: s2={ms2} s1={ms1}  (challenge {})", hex(&chv[..8]));
+    let (rs1, _) = q.lock().unwrap().send_raw(&m1, 0x1000);
+    println!("  revokeChallenge 0x136: s2={rs2} s1={rs1}");
 
-    // --- post-commit stats (best-effort, captured bytes): 0x132, 0x14f ---
-    q.lock().unwrap().send_raw(&unhex("5c01000001"), 0x1000);
-    let (p132b, _) = q.lock().unwrap().send_raw(&unhex("32010000020000000100000081000000070000002a000000010000001e0000000b000000ea070000010000004d0100000000000000000000013302"), 0x1000);
-    let (p132a, _) = q.lock().unwrap().send_raw(&unhex("3201000001"), 0x1000);
-    let (p14fb, _) = q.lock().unwrap().send_raw(&unhex("4f01000002000000010000000000000004000000000000000b330200000000000b"), 0x1000);
-    let mut p14fa = -1;
-    for _ in 0..200 {
-        let (st, _) = q.lock().unwrap().send_raw(&unhex("4f010000010000000100000000000000040000000b"), 0x1000);
-        p14fa = st;
-        if st == 0 {
-            break;
+    // Proof, not status codes: the enrollee's finger list must have grown.
+    let fingers_after = enrolled_fingers(&q, "0");
+    println!("  fingers for enrollee \"0\": before {fingers_before:?} -> after {fingers_after:?}");
+    let new: Vec<&String> = fingers_after.iter().filter(|f| !fingers_before.contains(f)).collect();
+    if let Some(id) = new.first() {
+        println!("\n*** ENROLL SAVED — new finger id {id:?} persisted in the TA ***");
+        let reg = trusty::gatekeeper::state_dir().join("enrolled-fingers");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
+        let _ = std::fs::create_dir_all(trusty::gatekeeper::state_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&reg) {
+            use std::io::Write;
+            let _ = writeln!(f, "{id}\t{now}\tuser=0");
         }
-    }
-    println!("  0x132: s2={p132b} s1={p132a}   0x14f: s2={p14fb} s1={p14fa}");
-
-    let _ = built;
-    if ms1 == 0 || ms2 == 0 {
-        println!("\n*** ENROLL COMMITTED — {good} frames accumulated + committed (0x136 s1={ms1}) ***");
-        if let Some(id) = &minted_finger {
-            let reg = trusty::gatekeeper::state_dir().join("enrolled-fingers");
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
-            let _ = std::fs::create_dir_all(trusty::gatekeeper::state_dir());
-            match std::fs::OpenOptions::new().create(true).append(true).open(&reg) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{id}\t{now}\tuser={}", std::env::var("MGR_USER").unwrap_or_else(|_| "0".into()));
-                    println!("    recorded finger id {id:?} in {}", reg.display());
-                }
-                Err(e) => println!("    could not record finger id: {e}"),
-            }
-        }
+        let _ = &minted_finger;
     } else {
-        println!("\nenroll NOT complete: commit s2={ms2} s1={ms1} (good={good})");
+        println!("\nenroll NOT saved (progress {good}/100, committed={committed})");
+        std::process::exit(1);
     }
     println!("done.");
 }
@@ -2079,4 +2121,35 @@ fn qfp_status_name(st: i32) -> &'static str {
         0 => "UNABLE_TO_PROCESS",
         _ => "?",
     }
+}
+
+/// Finger ids the TA has persisted for `enrollee`: retrieveEnrollee 0x145
+/// ([cmd][ver][enrollee char[37] @8], 51 B) -> enroll_record @8. Each finger is a
+/// 16 B id string from record offset 48 (reply @56) at a 16 B stride; the count is
+/// the u32 at reply @136. Verified: one finger -> "13" @56, count 1.
+fn enrolled_fingers(q: &std::sync::Arc<std::sync::Mutex<Qfs>>, enrollee: &str) -> Vec<String> {
+    let mut c = vec![0u8; 51];
+    c[0..4].copy_from_slice(&0x145u32.to_le_bytes());
+    let n = enrollee.len().min(36);
+    c[8..8 + n].copy_from_slice(&enrollee.as_bytes()[..n]);
+    let (_, s1, r) = mgr_two_phase(q, c);
+    if s1 != 0 || r.len() < 140 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([r[136], r[137], r[138], r[139]]).min(5) as usize;
+    (0..count)
+        .map(|i| {
+            let a = 56 + 16 * i;
+            r[a..(a + 16).min(136)].iter().take_while(|&&b| b != 0).map(|&b| b as char).collect()
+        })
+        .collect()
+}
+
+/// CLOCK_BOOTTIME-ish ms (the stock HAL stamps commands with QfpThread::getTimeMs).
+fn uptime_ms() -> u64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|v| (v * 1000.0) as u64)
+        .unwrap_or(0)
 }

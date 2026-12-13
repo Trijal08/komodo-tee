@@ -977,7 +977,15 @@ fn main() {
         let gapcap: u64 = std::env::var("REPLAY_GAPCAP").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
         let mut off = 0usize;
         let mut n = 0u32;
-        while off + 6 <= data.len() {
+        // REPLAY_MAX: stop after N commands (e.g. 570 = the pure init of
+        // chroot-preamble.seq, before its CBGE + enroll-begin), for MGR mode.
+        let replay_verbose = std::env::var("REPLAY_VERBOSE").is_ok();
+        let full_polls = std::env::var("REPLAY_FULL_POLLS").is_ok();
+        let mut last_setpath_ok = false;
+        let mut last_cmd: Vec<u8> = Vec::new();
+        let mut skipped_polls = 0u32;
+        let rmax: u32 = std::env::var("REPLAY_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(u32::MAX);
+        while off + 6 <= data.len() && n < rmax {
             let gap = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as u64;
             let len = u16::from_le_bytes(data[off + 4..off + 6].try_into().unwrap()) as usize;
             off += 6;
@@ -986,11 +994,22 @@ fn main() {
             }
             let cmd = data[off..off + len].to_vec();
             off += len;
+            let cid_ = u32::from_le_bytes([cmd[0], cmd[1], cmd[2], cmd[3]]);
+            let sub_ = if len > 4 { cmd[4] } else { 0 };
+            // ADAPTIVE setPath poll: the capture repeats the identical setPath.1 poll
+            // 541x (~30 s in the chroot, a timeout-bound wait), but on-device trace
+            // shows EVERY poll returns st=0/empty from the FIRST one — the remaining
+            // ~540 cost ~247 ms each (~2 min of startup). Once a setPath.1 poll has
+            // returned 0, skip further identical ones. REPLAY_FULL_POLLS=1 restores
+            // the full captured hammer.
+            if !full_polls && cid_ == 0x154 && sub_ == 1 && last_setpath_ok && cmd == last_cmd {
+                skipped_polls += 1;
+                n += 1;
+                continue;
+            }
             if n > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(gap.min(gapcap)));
             }
-            let cid_ = u32::from_le_bytes([cmd[0], cmd[1], cmd[2], cmd[3]]);
-            let sub_ = if len > 4 { cmd[4] } else { 0 };
             // The ONLY genuinely-dynamic command: 0x152 verifyEnroll carries a HAT bound
             // to THIS session's fresh 0x135 challenge. The dump's stale HAT -> -1. Patch
             // it with a fresh HAT (minted from the challenge the replayed 0x135 just
@@ -1041,14 +1060,111 @@ fn main() {
                     handle = Some(r[8..16].to_vec());
                 }
             }
+            if cid_ == 0x154 && sub_ == 1 {
+                last_setpath_ok = st == 0;
+            }
+            last_cmd = cmd.clone();
             let benign = matches!(st, 0 | -110 | -140 | -200 | -402);
-            if !benign || matches!(cid_, 0x152 | 0x12d | 0x16f | 0x143 | 0x136) {
+            if replay_verbose {
+                // REPLAY_VERBOSE: per-command status trace (evidence for replacing the
+                // captured-byte replay with computed builders + real poll loops)
+                let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                println!("  RTRACE #{n} {cid_:#06x}.{sub_} st={st} resp[{nz}B]={}", hex(&r[..nz.min(24)]));
+            } else if !benign || matches!(cid_, 0x152 | 0x12d | 0x16f | 0x143 | 0x136) {
                 println!("  REPLAY #{n} cmd={cid_:#06x}.{sub_} st={st}");
             }
             n += 1;
         }
-        println!("  REPLAY done: {n} commands sent verbatim with timing (cap {gapcap}ms)");
+        println!("  REPLAY done: {n} commands ({skipped_polls} redundant setPath.1 polls skipped; cap {gapcap}ms)");
     }
+
+    // ### MGR: enrollment management (list / delete) — exits after the op. ###
+    // Command IDs + layouts RE'd from libqfp-service.so QfpCommand::*Ver builders:
+    //   0x155 enumEnrollments   (no args; response = enrolled finger-ID strings)
+    //   0x147 deleteFinger      [u32 cmd][u32 sub][enrollee char[37] @8][finger char[16] @45]
+    //   0x148 deleteAllEnrollees
+    // All two-phase like the rest (s2 = prepare -> -402, s1 = result). Run after the
+    // init replay so the TA has reloadDatabase'd the store:
+    //   REPLAY_SEQ=.../chroot-preamble.seq REPLAY_MAX=570 MGR=list
+    //   ... MGR=delete:<fingerid> [MGR_USER=0]
+    //   ... MGR=deleteall MGR_CONFIRM=yes
+    if let Ok(op) = std::env::var("MGR") {
+        let user = std::env::var("MGR_USER").unwrap_or_else(|_| "0".into());
+        let list = |q: &std::sync::Arc<std::sync::Mutex<Qfs>>| {
+            let mut c = vec![0u8; 0x60];
+            c[0..4].copy_from_slice(&0x155u32.to_le_bytes());
+            let (s2, s1, r) = mgr_two_phase(q, c);
+            mgr_dump("enumEnrollments(0x155) [no enrollee] -> enrollees", s2, s1, &r);
+            // Probe: same command with the enrollee filled in at @8 — may return that
+            // enrollee's finger IDs (the AIDL onEnumerate yields (enrollee, int[] ids)).
+            let user = std::env::var("MGR_USER").unwrap_or_else(|_| "0".into());
+            let mut c = vec![0u8; 0x60];
+            c[0..4].copy_from_slice(&0x155u32.to_le_bytes());
+            c[8..8 + user.len().min(36)].copy_from_slice(&user.as_bytes()[..user.len().min(36)]);
+            let (s2, s1, r) = mgr_two_phase(q, c);
+            mgr_dump(&format!("enumEnrollments(0x155) [enrollee {user:?} @8]"), s2, s1, &r);
+        };
+        match op.as_str() {
+            "list" => list(&q),
+            "tielist" => {
+                // retrieveEnrolleeTiedFingerList = 0x176 (RE'd from
+                // QfpCommand::retrieveEnrolleeTiedFingerListVer): cmd@0, phase@4, the
+                // same helper value again @8, enrollee char[37] @12. @8's meaning is
+                // ambiguous in the disasm, so try both layouts (read-only).
+                for (tag, eoff, dup) in [("A enrollee@12 phase-dup@8", 12usize, true), ("B enrollee@8", 8usize, false)] {
+                    let mut c = vec![0u8; 64];
+                    c[0..4].copy_from_slice(&0x176u32.to_le_bytes());
+                    let n = user.len().min(36);
+                    c[eoff..eoff + n].copy_from_slice(&user.as_bytes()[..n]);
+                    // mgr_two_phase writes the phase at @4; mirror it at @8 for layout A
+                    c[4..8].copy_from_slice(&2u32.to_le_bytes());
+                    if dup { c[8..12].copy_from_slice(&2u32.to_le_bytes()); }
+                    let (s2, _) = q.lock().unwrap().send_raw(&c, 0x8000);
+                    c[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    if dup { c[8..12].copy_from_slice(&1u32.to_le_bytes()); }
+                    let (mut s1, mut r) = (-402, Vec::new());
+                    for _ in 0..60 {
+                        let (st, rr) = q.lock().unwrap().send_raw(&c, 0x8000);
+                        s1 = st; r = rr;
+                        if st != -402 { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    mgr_dump(&format!("tiedFingerList(0x176) [{tag}] user={user}"), s2, s1, &r);
+                }
+            }
+            "deleteall" => {
+                if std::env::var("MGR_CONFIRM").as_deref() != Ok("yes") {
+                    println!("MGR deleteall refused: set MGR_CONFIRM=yes (wipes EVERY enrollment)");
+                } else {
+                    let mut c = vec![0u8; 64];
+                    c[0..4].copy_from_slice(&0x148u32.to_le_bytes());
+                    let (s2, s1, r) = mgr_two_phase(&q, c);
+                    mgr_dump("deleteAllEnrollees(0x148)", s2, s1, &r);
+                    list(&q);
+                }
+            }
+            o if o.starts_with("delete:") => {
+                let fid = &o["delete:".len()..];
+                if fid.is_empty() || fid.len() > 15 || user.len() > 36 {
+                    println!("MGR delete: bad finger id {fid:?} (1-15 chars) or user {user:?}");
+                } else {
+                    println!("MGR: before delete:");
+                    list(&q);
+                    let mut c = vec![0u8; 64];
+                    c[0..4].copy_from_slice(&0x147u32.to_le_bytes());
+                    c[8..8 + user.len()].copy_from_slice(user.as_bytes());
+                    c[45..45 + fid.len()].copy_from_slice(fid.as_bytes());
+                    let (s2, s1, r) = mgr_two_phase(&q, c);
+                    mgr_dump(&format!("deleteFinger(0x147) user={user} finger={fid}"), s2, s1, &r);
+                    println!("MGR: after delete:");
+                    list(&q);
+                }
+            }
+            other => println!("MGR: unknown op {other:?} (list | delete:<id> | deleteall)"),
+        }
+        return;
+    }
+
     let mut sent_init = false;
     for &i in &order {
         if minimal || replaying { break; }
@@ -1062,7 +1178,6 @@ fn main() {
         // matching the live qfp-daemon flow, so verifyEnroll has a valid context.
         if id == 0x135 && !sent_init {
             sent_init = true;
-            eprintln!("[DBG] entered 0x135 block; NO_CBGE_PRECHAL={:?}", std::env::var("NO_CBGE_PRECHAL"));
             // ### CBGE BASELINE BUILD — must run BEFORE challenge/verifyEnroll/
             // enrollBegin, NOT after. The trustydump ordered-command correlation
             // (chroot vs native, finger off) shows the live qfp-daemon runs:
@@ -1381,7 +1496,7 @@ fn main() {
     }
     if std::env::var("IDENTIFY").is_ok() {
         // identify has no 0x135 challenge / SID (no HAT) — that's expected; go straight
-        // to the capture loop + 0x15e match poll.
+        // to the capture loop (identifyCapture 0x12c per finger press).
         println!("IDENTIFY: skipping SID/challenge requirement (not needed for auth)");
     }
     if sidv.len() >= 8 && chv.len() >= 8 {
@@ -1592,6 +1707,7 @@ fn main() {
     let mut prepared = false;
     let mut good = 0u32;
     let mut round = 0u32;
+    let mut ident_n = 0u32;
     while good < target && round < max_rounds {
         round += 1;
         // Hold a PM wakelock so the AP stays awake through the TA's secure
@@ -1628,6 +1744,54 @@ fn main() {
                 _ => continue,
             }
         };
+        // ### IDENTIFY: the real auth capture is identifyCapture = 0x12c (RE'd from
+        // QfpCommand::identifyCaptureVer: writes 0x12c, sub=2 -> -402 check -> sub=1),
+        // NOT enroll's 0x142 (which images but never runs the matcher -> nofeat).
+        // Layout from a REAL captured 0x12c (the chroot enroll's duplicate-check pass,
+        // ENROLL_INIT_12C, 217 B): @8 int=1, @80 enrollee "0", @148 X, @152 Y,
+        // @168 uptime-ms token, @216 stage 0x02. Response = match_response (decoded
+        // empirically from this dump).
+        if identify {
+            let mut ic = unhex(ENROLL_INIT_12C);
+            ic[148..152].copy_from_slice(&(x as u32).to_le_bytes());
+            ic[152..156].copy_from_slice(&(y as u32).to_le_bytes());
+            let up_ms: u32 = std::fs::read_to_string("/proc/uptime").ok()
+                .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+                .map(|v| (v * 1000.0) as u32).unwrap_or(0);
+            ic[168..172].copy_from_slice(&up_ms.to_le_bytes());
+            ic[4..8].copy_from_slice(&2u32.to_le_bytes());
+            let (i2, r2) = q.lock().unwrap().send_raw(&ic, 0x8000);
+            ic[4..8].copy_from_slice(&1u32.to_le_bytes());
+            let (mut i1, mut r1) = (-402, Vec::new());
+            for _ in 0..100 {
+                let (st, rr) = q.lock().unwrap().send_raw(&ic, 0x8000);
+                i1 = st;
+                r1 = rr;
+                if st != -402 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let nz2 = r2.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            let nz1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            println!("r{round:4} IDENT ({x},{y}) 0x12c s2={i2} [{nz2}B]={}", hex(&r2[..nz2.min(48)]));
+            println!("       0x12c s1={i1} [{nz1}B]");
+            // full match_response, 32 B/row with offsets, for diffing enrolled vs
+            // non-enrolled fingers (match flag / finger-id / HAT live in here)
+            for o in (0..nz1).step_by(32) {
+                let e = (o + 32).min(nz1);
+                if r1[o..e].iter().any(|&b| b != 0) {
+                    println!("         @{o:3} {}", hex(&r1[o..e]));
+                }
+            }
+            ident_n += 1;
+            let ident_max: u32 = std::env::var("IDENT_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+            if ident_n >= ident_max {
+                println!("\n=== IDENTIFY: {ident_n} frames captured ===");
+                break;
+            }
+            continue;
+        }
         // The ultrasonic FRAME (~516 KB) is written by the TA into the shared reply
         // buffer; the chroot allocates a 0x81000 (528384 B) dma-buf per capture.
         let cap_b1: u32 = std::env::var("CAP_B1").ok().and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(if async_cap { 0x1000 } else { 0x81000 });
@@ -1679,20 +1843,6 @@ fn main() {
             let tag = if cacq || eacq { "ACQ" } else if cresp.get(8) == Some(&0xfe) { "rej" } else { "nofeat" };
             println!("r{round:4} ASYNC ({x},{y}) cap={cst} {tag} cresp8={:02x?} prog={prog} good={good} | ipc={ipc:?} ev4={e4s}[{e4nz}]={} ev1={e1s}[{e1nz}]={} 16f={pfs}[{pfnz}]={}",
                 cresp.get(8), hex(&e4r[..e4nz.min(28)]), hex(&e1r[..e1nz.min(28)]), hex(&pfr[..pfnz.min(24)]));
-            if identify {
-                // identify match poll: 0x15e.s2 (token) then 0x15e.s1 (result). The
-                // chroot auth polls this per frame; a match shows in the s1 response.
-                let mut m2 = unhex("5e010000020000000000000000000000000002");
-                m2[16..18].copy_from_slice(&tok().to_le_bytes());
-                let (i2, _) = q.lock().unwrap().send_raw(&m2, 0x8000);
-                let (i1, ir) = q.lock().unwrap().send_raw(&unhex("5e01000001"), 0x8000);
-                let inz = ir.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-                println!("       0x15e match: s2={i2} s1={i1} [{inz}B]={}", hex(&ir[..inz.min(40)]));
-                if i1 == 0 && inz >= 8 {
-                    println!("\n*** IDENTIFY MATCH *** 0x15e s1=0 [{inz}B]={}", hex(&ir[..inz.min(40)]));
-                    break;
-                }
-            }
             continue;
         }
 
@@ -1713,7 +1863,7 @@ fn main() {
             q.lock().unwrap().send_raw(&c, 0x1000);
             prepared = true;
         }
-        let (pst, pr) = q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x2000);
+        let (pst, _pr) = q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x2000);
         q.lock().unwrap().send_raw(&unhex("7f01000001"), 0x1000);
         q.lock().unwrap().send_raw(&unhex("3e01000001"), 0x1000);
         // PARITY: the chroot's readEvent thread does a SECOND drain round per frame
@@ -1738,23 +1888,9 @@ fn main() {
         }
         let tag = if acq { "ACQ" } else if cresp.len() >= 9 && cresp[8] == 0xfe { "rej" } else { "nofeat" };
         println!("r{round:4}: finger=({x},{y}) st={state} cap={cst} {tag} prog={prog} good={good}");
-        if identify {
-            // identify match poll: 0x15e.s2 (token) then 0x15e.s1 (result). The chroot
-            // auth polls this after frames; a match should show in the s1 response.
-            let mut m2 = unhex("5e010000020000000000000000000000000002");
-            m2[16..18].copy_from_slice(&tok().to_le_bytes());
-            let (i2, _) = q.lock().unwrap().send_raw(&m2, 0x8000);
-            let (i1, ir) = q.lock().unwrap().send_raw(&unhex("5e01000001"), 0x8000);
-            let inz = ir.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-            println!("       0x15e match: s2={i2} s1={i1} [{inz}B]={}", hex(&ir[..inz.min(40)]));
-            if i1 == 0 && inz >= 8 {
-                println!("\n*** IDENTIFY MATCH *** 0x15e s1=0 [{inz}B]={}", hex(&ir[..inz.min(40)]));
-                break;
-            }
-        }
     }
     if identify {
-        println!("\n=== IDENTIFY done (match result in the 0x15e polls above; no enroll finalize) ===");
+        println!("\n=== IDENTIFY done (match_response per frame in the 0x12c dumps above; no enroll finalize) ===");
         return;
     }
     println!("\ncaptured good={good} frames -> finalize (chroot: armCap + 0x16f + commit)");
@@ -1814,4 +1950,34 @@ fn main() {
         println!("\nenroll NOT complete: commit s2={ms2} s1={ms1} (good={good})");
     }
     println!("done.");
+}
+
+/// MGR helper: send a two-phase qfs command. s2 (prepare) normally returns -402;
+/// then s1 (same args) is polled until it stops returning -402 (fetch-pending).
+fn mgr_two_phase(q: &std::sync::Arc<std::sync::Mutex<Qfs>>, mut cmd: Vec<u8>) -> (i32, i32, Vec<u8>) {
+    cmd[4..8].copy_from_slice(&2u32.to_le_bytes());
+    let (s2, _) = q.lock().unwrap().send_raw(&cmd, 0x8000);
+    cmd[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let (mut s1, mut r) = (-402, Vec::new());
+    for _ in 0..60 {
+        let (st, rr) = q.lock().unwrap().send_raw(&cmd, 0x8000);
+        s1 = st;
+        r = rr;
+        if st != -402 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    (s2, s1, r)
+}
+
+/// MGR helper: print status + hex + ASCII of a response (finger IDs are ASCII).
+fn mgr_dump(tag: &str, s2: i32, s1: i32, r: &[u8]) {
+    let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+    let asc: String = r[..nz.min(512)]
+        .iter()
+        .map(|&b| if (32..127).contains(&b) { b as char } else { '.' })
+        .collect();
+    println!("  {tag}: s2={s2} s1={s1} resp[{nz}B]={}", hex(&r[..nz.min(256)]));
+    println!("      ascii: {asc}");
 }

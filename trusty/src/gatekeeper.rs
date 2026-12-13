@@ -215,6 +215,15 @@ fn enroll_new(ch: &mut Channel) -> Result<Credential, String> {
     let handle = get_sized(&rbody, &mut 0).ok_or("gk enroll: short handle")?;
     let c = Credential { uid, handle, secret, origin: "newly enrolled" };
     save(&c).map_err(|e| format!("persist credential: {e}"))?;
+    // The credential record lives on the rootfs, but fingerprint templates live in
+    // the TEE's secure storage and survive a reflash. Templates enrolled under a
+    // PREVIOUS credential are now orphaned: they no longer verify, and they make
+    // re-enrolling the same finger fail the TA's duplicate check (~45% wall).
+    eprintln!(
+        "gk: WARNING created a NEW Gatekeeper credential (uid {uid}). Any fingerprint \
+         templates enrolled before (e.g. prior to a reflash) are orphaned — list them \
+         with `enroll MGR=list` and wipe with `MGR=deleteall MGR_CONFIRM=yes`."
+    );
     Ok(c)
 }
 

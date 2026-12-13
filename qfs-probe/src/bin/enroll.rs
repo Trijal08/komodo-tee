@@ -1878,25 +1878,41 @@ fn main() {
         // frame) BACK-TO-BACK on the first finger-down; we were sending s3 on one
         // finger-down and the first s2 on the NEXT, breaking the open/first-frame
         // pairing. Send s3 then s2 immediately; every later frame is s2.
-        if first {
-            let mut s3 = unhex(CAPTURE[0].d);
-            if s3.len() >= 36 {
-                s3[28..32].copy_from_slice(&(x as u32).to_le_bytes());
-                s3[32..36].copy_from_slice(&(y as u32).to_le_bytes());
+        // enrollCaptureVer = 0x142 (libqfp-service.so): 64-byte request
+        //   @0 cmd  @4 version  @8 u32 arg  @16 qfp_touchinfo (40 B)  @56 u64 time-ms (v>=3)
+        // qfp_touchinfo: +4 =1, +8 =1, +12 x, +16 y, +32 u64 TIMESTAMP (ms) of the touch.
+        // The first capture goes out as v3 (the TA answers -402 = version unsupported and
+        // the HAL drops to v2 for every later frame), exactly as the stock daemon did.
+        //
+        // BUG this replaces: both requests were replayed captured bytes. The v3 one kept
+        // the recording's touch timestamp (0x033702 = 210.7 s uptime) forever; the v2
+        // ones carried `tok()` = ms & 0xffff plus a constant 0x01 at @50 — that byte was
+        // never a "commit flag", it is byte 2 of the recording's timestamp (0x01e35b =
+        // 123.7 s). So the TA was told every touch happened at a bogus time (correct only
+        // for uptimes 65-131 s), which plausibly pairs the touch with the wrong
+        // ultrasonic frames: captures were "accepted" yet the template never matched.
+        // Identify always sent a real timestamp in the same field — and identify works.
+        let now = mono_ms();
+        let touch = |ver: u32| -> Vec<u8> {
+            let mut c = vec![0u8; 64];
+            c[0..4].copy_from_slice(&0x142u32.to_le_bytes());
+            c[4..8].copy_from_slice(&ver.to_le_bytes());
+            c[8..12].copy_from_slice(&1u32.to_le_bytes());
+            c[20..24].copy_from_slice(&1u32.to_le_bytes());
+            c[24..28].copy_from_slice(&1u32.to_le_bytes());
+            c[28..32].copy_from_slice(&(x as u32).to_le_bytes());
+            c[32..36].copy_from_slice(&(y as u32).to_le_bytes());
+            c[48..56].copy_from_slice(&now.to_le_bytes());
+            if ver >= 3 {
+                c[56..64].copy_from_slice(&mono_ms().to_le_bytes());
             }
-            q.lock().unwrap().send_raw(&s3, cap_b1);
+            c
+        };
+        if first {
+            q.lock().unwrap().send_raw(&touch(3), cap_b1);
             first = false;
         }
-        // DEVICE-DIFF (2026-12-02, ENROLL-working-20261129 vs ours): the WORKING
-        // 0x142 sub=2 is 51 bytes = [..][token u16 @48][0x01 @50]; ours was 50 bytes
-        // (token at [48..50], NO trailing 0x01). The missing 0x01 @50 is the
-        // "commit/accept this frame into the enroll" flag — without it the TA returns
-        // resp[8]=0xfe (rej) on EVERY frame (good never climbs). Working responses with
-        // the 0x01 present = resp `00000000 02000000 0201 <pct> ..` pct 5,10,15,20...
-        let mut cap = unhex("42010000020000000100000000000000000000000100000001000000c7020000b60800000000000000000000000000005be301");
-        cap[48..50].copy_from_slice(&tok().to_le_bytes());
-        cap[28..32].copy_from_slice(&(x as u32).to_le_bytes());
-        cap[32..36].copy_from_slice(&(y as u32).to_le_bytes());
+        let cap = touch(2);
         let (cst, cresp) = q.lock().unwrap().send_raw(&cap, cap_b1);
 
         if async_cap {
@@ -2152,4 +2168,12 @@ fn uptime_ms() -> u64 {
         .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
         .map(|v| (v * 1000.0) as u64)
         .unwrap_or(0)
+}
+
+/// CLOCK_MONOTONIC in ms: the clock the qbt driver stamps finger events with
+/// (ktime_get_ts64), used for qfp_touchinfo timestamps.
+fn mono_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
 }

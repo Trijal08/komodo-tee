@@ -259,6 +259,9 @@ fn run(cfg: &Config, client: &mut Client, op: Op) -> io::Result<bool> {
                         break;
                     }
                     Ok(_) => {
+                        // keep the tool's own account (frames, verdicts, commit) in the
+                        // journal: it is the only record of what the TA said
+                        eprintln!("tool: {}", line.trim_end());
                         if let Some(reply) = translate(&op, line.trim_end(), &mut state) {
                             client.reply(&reply)?;
                         }

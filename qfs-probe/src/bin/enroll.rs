@@ -970,6 +970,11 @@ fn main() {
     // timing — so any remaining divergence from the chroot cannot be a missed/mis-timed
     // command. Stale tokens/HAT are sent as-is first (tokens are telemetry; 0x152 does
     // not validate the HAT HMAC per the RE). REPLAY_GAPCAP caps each sleep (ms).
+    // Finger ID minted by enrollBegin (0x12d.2 resp: ASCII id at @12, e.g. "169"). Each
+    // 0x12d.2 poll mints a fresh incrementing id; the template is recorded under the
+    // LAST one minted before the captures (most likely binding). Persisted on commit to
+    // $KOMODO_FP_STATE/enrolled-fingers so MGR=delete:<id> has something to target.
+    let mut minted_finger: Option<String> = None;
     let replaying = std::env::var("REPLAY_SEQ").is_ok();
     if replaying {
         let path = std::env::var("REPLAY_SEQ").unwrap();
@@ -1063,6 +1068,16 @@ fn main() {
             if cid_ == 0x154 && sub_ == 1 {
                 last_setpath_ok = st == 0;
             }
+            if cid_ == 0x12d && sub_ == 2 && st == 0 && r.len() > 12 {
+                let id: String = r[12..r.len().min(12 + 16)]
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as char)
+                    .collect();
+                if !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                    minted_finger = Some(id);
+                }
+            }
             last_cmd = cmd.clone();
             let benign = matches!(st, 0 | -110 | -140 | -200 | -402);
             if replay_verbose {
@@ -1076,6 +1091,9 @@ fn main() {
             n += 1;
         }
         println!("  REPLAY done: {n} commands ({skipped_polls} redundant setPath.1 polls skipped; cap {gapcap}ms)");
+        if let Some(id) = &minted_finger {
+            println!("  enrollBegin minted finger id {id:?} (recorded on commit)");
+        }
     }
 
     // ### MGR: enrollment management (list / delete) — exits after the op. ###
@@ -1103,6 +1121,11 @@ fn main() {
             c[8..8 + user.len().min(36)].copy_from_slice(&user.as_bytes()[..user.len().min(36)]);
             let (s2, s1, r) = mgr_two_phase(q, c);
             mgr_dump(&format!("enumEnrollments(0x155) [enrollee {user:?} @8]"), s2, s1, &r);
+            let reg = trusty::gatekeeper::state_dir().join("enrolled-fingers");
+            match std::fs::read_to_string(&reg) {
+                Ok(t) => println!("  local finger registry ({}), id/epoch/user:\n{}", reg.display(), t.trim_end()),
+                Err(_) => println!("  local finger registry: none yet ({})", reg.display()),
+            }
         };
         match op.as_str() {
             "list" => list(&q),
@@ -1946,6 +1969,19 @@ fn main() {
     let _ = built;
     if ms1 == 0 || ms2 == 0 {
         println!("\n*** ENROLL COMMITTED — {good} frames accumulated + committed (0x136 s1={ms1}) ***");
+        if let Some(id) = &minted_finger {
+            let reg = trusty::gatekeeper::state_dir().join("enrolled-fingers");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0);
+            let _ = std::fs::create_dir_all(trusty::gatekeeper::state_dir());
+            match std::fs::OpenOptions::new().create(true).append(true).open(&reg) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{id}\t{now}\tuser={}", std::env::var("MGR_USER").unwrap_or_else(|_| "0".into()));
+                    println!("    recorded finger id {id:?} in {}", reg.display());
+                }
+                Err(e) => println!("    could not record finger id: {e}"),
+            }
+        }
     } else {
         println!("\nenroll NOT complete: commit s2={ms2} s1={ms1} (good={good})");
     }

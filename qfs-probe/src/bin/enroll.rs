@@ -11,8 +11,10 @@
 mod enrollseq;
 #[path = "../gk.rs"]
 mod gk;
+#[path = "../qbt.rs"]
+mod qbt;
 use enrollseq::{C, CAPTURE, COMMIT, PREAMBLE};
-use std::io::{self, Write};
+use std::io;
 use trusty::{Channel, DmaBuf, TRUSTY_SHARE};
 
 const QFS_PORT: &str = "com.android.trusty.qfs";
@@ -26,19 +28,34 @@ const ENROLL_INIT_12C: &str = "2c01000004000000010000000000000000000000000000000
 fn put_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
+// Set true only while a 0x142 capture holds the Qfs channel, so the concurrent
+// qbt_ipc servicer skips retrieveIPC then (it would block on the lock for the
+// ~3 s secure-SPI image and stall the sensor doorbell FIFO -> -248). Outside
+// captures (the whole activation/pre-enroll phase) the servicer DOES retrieveIPC
+// to drive the async framework load's 0x1d re-init loop.
+static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// The concurrent qbt_ipc servicer must NOT issue qfs sends (retrieveIPC 0x15c) during
+// the preamble: a single-threaded qfs-probe runs the whole init + setPath st=0 cleanly,
+// but the enroll's servicer sending 0x15c on the shared channel during the preamble
+// corrupts it after command 1 (every later send -> ENOTCONN). The servicer's 0x15c was
+// based on the disproven theory that it drives the async framework load; the framework/
+// CBGE is actually built by the straight pre-challenge 0x132+calib run. Gate it: the
+// servicer only drains the qbt_ipc doorbell (ack-only) until the preamble completes.
+static PREAMBLE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn doorbell(seq: u32, b0: u32, b1: u32) -> Vec<u8> {
+    let _ = seq;
     let mut d = Vec::new();
+    // The MSFQ doorbell iov is JUST the two buffer descriptors [MSFQ][size][0][0];
+    // the kernel (TIPC_IOC_SEND_MSG) appends one FFA handle entry per shared fd,
+    // in order (buf0 then buf1). Our old code ALSO hand-wrote two seq-based handle
+    // entries, so the TA saw FOUR entries (our bogus seq ones + the kernel's real
+    // handles) = a 128B doorbell vs the HAL's 80B. The framework-load (0x17b
+    // openFramework) path parses this strictly and never loaded. Match the HAL:
+    // emit only the two descriptors and let the kernel append the real handles.
     for (m, s) in [(MSFQ, b0), (MSFQ, b1)] {
         put_u32(&mut d, m);
         put_u32(&mut d, s);
-        put_u32(&mut d, 0);
-        put_u32(&mut d, 0);
-    }
-    for (s, sz) in [(seq, b0), (seq + 1, b1)] {
-        put_u32(&mut d, s);
-        put_u32(&mut d, 1);
-        put_u32(&mut d, sz);
-        put_u32(&mut d, 0);
         put_u32(&mut d, 0);
         put_u32(&mut d, 0);
     }
@@ -48,6 +65,13 @@ fn tok() -> u16 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (((ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000) & 0xffff) as u16
+}
+/// Full u32 monotonic-ms transaction token, as the chroot's CBGE/activation
+/// commands (0x130/0x154/0x160/0x15c/0x134) carry it (e.g. 0x18960).
+fn tok32() -> u32 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ((ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000) as u32
 }
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2)
@@ -63,14 +87,27 @@ struct Qfs {
     buf0: DmaBuf,
     buf1: DmaBuf,
     seq: u32,
+    registered: bool,
 }
+// Qfs holds dma-buf mmap pointers (*mut u8); all access is serialized behind a
+// Mutex (the concurrent qbt_ipc servicer + main thread share one qfs channel),
+// so it is safe to send across threads.
+unsafe impl Send for Qfs {}
 impl Qfs {
     fn open() -> io::Result<Qfs> {
         Ok(Qfs {
             ch: Channel::connect(QFS_PORT)?,
             buf0: DmaBuf::alloc(0x1000)?,
-            buf1: DmaBuf::alloc(0x81000)?, // large enough for any data/capture buffer
+            // buf1 size MUST match the MSFQ descriptor the TA parses. The HAL uses
+            // a 0x1000 buf1 (capture showed handle size 0x1000); our old 0x81000
+            // buffer made the shared handle 0x81000 while the descriptor said
+            // 0x1000, a mismatch the openFramework load rejects. BUF1_SZ env lets
+            // capture phases request a bigger buffer later.
+            buf1: DmaBuf::alloc(
+                std::env::var("BUF1_SZ").ok().and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0x1000) as usize,
+            )?,
             seq: 1,
+            registered: false,
         })
     }
     /// Send a template command (patching the uptime-ms token), return the
@@ -79,6 +116,13 @@ impl Qfs {
         let mut data = unhex(c.d);
         if c.tok != 9999 && c.tok + 2 <= data.len() {
             data[c.tok..c.tok + 2].copy_from_slice(&tok().to_le_bytes());
+            // Vendor commands carry a 3-byte token [u16 uptime_ms][stage=0x01].
+            // Our enrollseq extraction dropped the trailing stage byte on every
+            // patched command, so they went out 1 byte short (chroot cmds are all
+            // exactly +1). Append it when the token is the final field.
+            if std::env::var("NO_STAGE").is_err() && c.tok + 2 == data.len() {
+                data.push(0x01);
+            }
         }
         if let Some((off, bytes)) = patch {
             if off + bytes.len() <= data.len() {
@@ -89,15 +133,68 @@ impl Qfs {
     }
 
     fn send_raw(&mut self, data: &[u8], b1: u32) -> (i32, Vec<u8>) {
+        // The strace of the real qfp-daemon shows it allocates a FRESH buf0 AND
+        // buf1 dma-buf for EVERY qfs command (DMA_HEAP_IOCTL_ALLOC x2 per send),
+        // then drops them. Our old code REUSED one buf0/buf1 pair and cleared buf1
+        // each send — which clobbers the async openFramework (0x17b) result buffer
+        // on the very next 0x17b.s1 poll, so the framework never finishes loading
+        // (ev=-140). Match the HAL: fresh buffers per command. NO_FRESH_BUF keeps
+        // the old reuse path for A/B testing.
+        if std::env::var("NO_FRESH_BUF").is_err() {
+            // Floor the fresh buf1 at the capture-buffer size (0x81000) like the
+            // persistent path's max_b1. loadBGE and the calib polls pass a small b1 in
+            // the doorbell but the TA writes a larger result into buf1; a 0x2000 fresh
+            // buf1 was too small -> loadBGE -110 (persistent's always-big buf1 gave
+            // st=0). Fresh fds per command (fixes the re-lend ENOTCONN) + a big alloc.
+            let b1sz = std::env::var("BUF1_SZ")
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x8000)
+                .max(b1) as usize;
+            let mut buf0 = DmaBuf::alloc(0x1000).expect("alloc buf0");
+            let mut buf1 = DmaBuf::alloc(b1sz).expect("alloc buf1");
+            buf0.write(data);
+            let db = doorbell(self.seq, 0x1000, b1);
+            self.ch
+                .send_msg(&[&db], &[(buf0.raw_fd(), TRUSTY_SHARE), (buf1.raw_fd(), TRUSTY_SHARE)])
+                .expect("send_msg");
+            let mut rb = [0u8; 32];
+            let _ = self.ch.recv(&mut rb); // "ABCD" completion
+            self.seq += 3;
+            let r = buf1.read(b1 as usize);
+            let st = i32::from_le_bytes(r[0..4].try_into().unwrap());
+            return (st, r);
+        }
         self.buf0.clear();
         self.buf0.write(data);
         self.buf1.clear();
         let db = doorbell(self.seq, 0x1000, b1);
-        self.ch
-            .send_msg(&[&db], &[(self.buf0.raw_fd(), TRUSTY_SHARE), (self.buf1.raw_fd(), TRUSTY_SHARE)])
-            .expect("send_msg");
+        {
+            // The concurrent qbt_ipc servicer shares this channel and can issue its
+            // first send before the TIPC socket has finished connecting at startup,
+            // yielding ENOTCONN (107). Retry instead of .expect() panicking — a panic
+            // here poisons the Qfs mutex and takes down the main thread too. Earlier
+            // runs only survived by winning the race.
+            let fd0 = self.buf0.raw_fd();
+            let fd1 = self.buf1.raw_fd();
+            let shm = [(fd0, TRUSTY_SHARE), (fd1, TRUSTY_SHARE)];
+            let mut tries = 0;
+            loop {
+                match self.ch.send_msg(&[&db], &shm) {
+                    Ok(_) => break,
+                    Err(_) if tries < 150 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => {
+                        eprintln!("send_msg gave up after {tries} retries: {e}");
+                        return (-107, vec![0u8; b1.max(4) as usize]);
+                    }
+                }
+            }
+        }
         let mut rb = [0u8; 32];
-        let _ = self.ch.recv(&mut rb); // "ABCD" completion
+        let _ = self.ch.recv(&mut rb);
         self.seq += 3;
         let r = self.buf1.read(b1 as usize);
         let st = i32::from_le_bytes(r[0..4].try_into().unwrap());
@@ -109,11 +206,144 @@ fn cid(c: &C) -> u32 {
     u32::from_le_bytes(unhex(c.d)[0..4].try_into().unwrap())
 }
 
+/// AOC under-display-FPS clock bring-up, exactly like the HAL does at startup:
+/// write the clock source (DISP=1), then READ both osc+disp freqs. The reads
+/// are not cosmetic - each issues an AOC CMD_UDFPS_GET_CLOCK_FREQUENCY on the
+/// control queue, which makes the AOC actually measure/stabilise the sensor
+/// clock. Without a clock the ultrasonic sensor never runs and the TA framework
+/// returns -140 forever (0x139/0x16f). Order matters: AOC setup BEFORE qfs.
+fn aoc_udfps_clock_setup() {
+    let base = "/sys/devices/platform/soc@0/15200000.aoc/control";
+    let src = std::env::var("CLK_SRC").unwrap_or_else(|_| "1".into());
+    // Each clock-source WRITE sits in the AOC control queue; one per enroll run piles
+    // up and WEDGES the queue after ~5 runs (then every write EAGAINs). The chroot sets
+    // it ONCE per boot. Mirror that: a /tmp marker (cleared on cold boot) means the
+    // transducer clock is already on this boot -> skip the re-set, keep the AOC healthy.
+    let marker = "/tmp/.aoc-udfps-clock-set";
+    if std::path::Path::new(marker).exists() && std::env::var("FORCE_CLK_SET").is_err() {
+        println!("AOC udfps: transducer clock already set this boot (skipping re-set)");
+        return;
+    }
+    // The clock-source WRITE itself returns EAGAIN (os error 11) when the AOC
+    // control queue is still busy right after boot — the chroot HAL only writes it
+    // ~20 s in, by which point the AOC is warm, so its write succeeds. Our native
+    // fires it at startup and the single write fails, leaving the ultrasonic
+    // TRANSDUCER clock off: passive acoustic reads (0x13e) still work, but active
+    // finger imaging (0x142 capture) gets no frame -> -248 and the enroll never
+    // progresses. RETRY the write on EAGAIN until the AOC services it.
+    let set_secs: u64 = std::env::var("CLK_SET_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(set_secs);
+    let mut set_ok = false;
+    let mut attempts = 0u32;
+    while std::time::Instant::now() < deadline {
+        attempts += 1;
+        match std::fs::write(format!("{base}/udfps_set_clock_source"), &src) {
+            Ok(_) => {
+                println!("AOC udfps: clock source set = {src} (after {attempts} attempts)");
+                set_ok = true;
+                let _ = std::fs::write(marker, "1");
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                println!("AOC udfps: set clock source FAILED (non-EAGAIN): {e}");
+                break;
+            }
+        }
+    }
+    if !set_ok {
+        println!("AOC udfps: clock source write never succeeded in {set_secs}s ({attempts} attempts) — transducer clock OFF");
+    }
+    // DO NOT read udfps_get_osc_freq / udfps_get_disp_freq here. Each GET issues a
+    // CMD_UDFPS_GET_CLOCK_FREQUENCY on the AOC "control" queue and, on our minimal
+    // stack, the AOC does not service it promptly; our 12x retry flood then leaves
+    // the control queue FULL (tx-rx>=slots) so EVERY later udfps write EAGAINs —
+    // including the NEXT process's clock SET, leaving its transducer clock OFF and
+    // the ultrasonic imaging timing out. The freq reads only ever return 0 anyway.
+    // The SET alone starts the transducer clock (verified: with the clock set,
+    // createSession baseline imaging blocks ~0.5 s and succeeds; with it off it
+    // times out). Skip the reads entirely to keep the AOC control queue healthy.
+    if set_ok {
+        println!("AOC udfps: transducer clock ON (freq reads skipped — they stick the AOC queue)");
+    }
+    // DO_FREQ_READ: the real HAL reads udfps_get_osc_freq/udfps_get_disp_freq (AOC
+    // CMD 211) after setting the source. We normally skip them (they flood/stick the
+    // control queue). But our imaging is degraded vs the chroot (9c no-frame / 00
+    // no-features — states the HAL never emits), which hints the freq read may not be
+    // purely informational: it may finalize the transducer oscillator config. Do ONE
+    // read of each (no retry/flood) and log the value to test that.
+    if set_ok { println!("AOC udfps: transducer clock ON"); }
+    // freq read is DEFAULT OFF: it EAGAINs on both chroot and us (AOC never services
+    // the GET) and the retry flood WEDGES the AOC control queue. Only on DO_FREQ_READ.
+    if set_ok && std::env::var("DO_FREQ_READ").is_ok() {
+        // Chroot parity: the bridge reads osc/disp freq right after setting the clock.
+        // This is NOT just logging — it appears to START the transducer's CONTINUOUS
+        // oscillation (without it our sensor images ONE frame then idles; the chroot
+        // images the background continuously -> builds the baseline). The read EAGAINs
+        // until the AOC control queue is warm (~20s post-boot), so RETRY each ONCE-warm
+        // (spaced, not flooded) until it returns a value.
+        let fr_secs: u64 = std::env::var("FREQ_READ_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(25);
+        for name in ["udfps_get_osc_freq", "udfps_get_disp_freq"] {
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(fr_secs);
+            loop {
+                match std::fs::read_to_string(format!("{base}/{name}")) {
+                    Ok(v) => { println!("AOC udfps: {name} = {}", v.trim()); break; }
+                    Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && std::time::Instant::now() < dl => {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    Err(e) => { println!("AOC udfps: {name} read gave up: {e}"); break; }
+                }
+            }
+        }
+    }
+}
+
+/// Pre-create the VFS calibration files, exactly like komodo-fp-chroot
+/// setup_data(). The HAL's updateToVfsInternal opens these WITHOUT O_CREAT; on a
+/// fresh unit they are absent, every save ENOENTs, the TA can never persist its
+/// acoustic baseline, and the finger-detect scan reads the VFS back as magic 0/0
+/// -> BAD_CALIBRATION -> SG_ERR 0x14 then 0x07, finger-independent. Pre-creating
+/// them empty lets the save succeed so a real BG-E calibration fills the baseline.
+fn stage_vfs_files() {
+    let files = [
+        "/data/vendor/misc/qti_fp/vfs_calib.dat",
+        "/data/vendor/misc/qti_fp/tmplt_update_log.dat",
+        "/data/vendor/misc/qti_fp/debuglite/last_call.txt",
+        "/data/vendor_de/0/fpdata/vfs_tmplt.dat",
+        "/mnt/vendor/persist/qti_fp/vfs_bge.dat",
+    ];
+    for f in files {
+        if let Some(dir) = std::path::Path::new(f).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::OpenOptions::new().create(true).write(true).open(f) {
+            Ok(_) => {}
+            Err(e) => println!("VFS stage: {f} FAILED: {e}"),
+        }
+    }
+    println!("VFS: staged {} calibration files", files.len());
+}
+
 fn main() {
-    let mut q = Qfs::open().expect("connect qfs (is it loaded + free?)");
+    if std::env::var("NO_CLK").is_err() {
+        aoc_udfps_clock_setup();
+    }
+    if std::env::var("NO_VFS").is_err() {
+        stage_vfs_files();
+    }
+    let q = std::sync::Arc::new(std::sync::Mutex::new(Qfs::open().expect("connect qfs (is it loaded + free?)")));
     println!("connected; running enroll preamble ({} cmds)...", PREAMBLE.len());
 
     let mut handle: Option<Vec<u8>> = None;
+    // The COMMIT (0x136) handle is the enroll CHALLENGE from the first 0x135
+    // (the working template commits with the same 8 bytes it put in the HAT),
+    // NOT the empty 0x152 reply. Capture it when we mint the HAT.
+    let mut challenge_handle: Option<Vec<u8>> = None;
+    // The finalize (0x143) binds the captured template to our Gatekeeper
+    // secure_user_id (SID) - HAT bytes 9..17.
+    let mut sid: Option<Vec<u8>> = None;
     // 0x135 (sub=1) issues the enroll challenge at resp[8..16]; we mint a HAT
     // over it with the NATIVE Gatekeeper credential and inject the token into
     // 0x152 ENROLL_BEGIN (HAT at offset 16, version byte stripped = 68 bytes).
@@ -139,8 +369,694 @@ fn main() {
     } else {
         (0..PREAMBLE.len()).collect()
     };
+    // The static enrollseq replays a WHOLE captured enroll: first challenge/
+    // verify/enrollBegin, then a mid-sequence 0x136 COMMIT (idx 31) + a second
+    // begin. Replaying that commit leaves the TA out of enroll mode, so our
+    // capture frames never accumulate (0x16f stays -140). Stop the preamble right
+    // after the first enrollBegin + 0x144 arm (idx 28) and let OUR loop capture.
+    let preamble_end: usize = std::env::var("PREAMBLE_END")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(29);
+
+    // Arm the qbt sensor relay BEFORE the preamble. 0x0180 (OPEN_DEVICE) is the
+    // FIRST preamble command and it TIMES OUT (-110) when the sensor HW/IPC isn't
+    // armed — the chroot coordinates the sensor before opening the device. With
+    // the device not truly open, the enroll never activates (0x139/0x16f = -140).
+    // QBT_IPC_ONLY: match the chroot's activation sequence — ENABLE_IPC only, NO
+    // finger-detect / CONFIGURE until capture time (configure_fd() later).
+    // DEFAULT to ENABLE_IPC-only arming (like the HAL): arming finger-detect
+    // (ENABLE_FD) up front holds the ultrasonic sensor in the wrong mode so the
+    // TA's imaging TIMES OUT (createSession baseline capture blocked 2.4-10 s and
+    // failed; with ENABLE_FD deferred it images in ~0.5 s like the chroot). We arm
+    // ENABLE_FD only at capture time via configure_fd(). QBT_FULL_ARM forces the
+    // old full arm() for A/B testing.
+    let ipc_only = std::env::var("QBT_FULL_ARM").is_err();
+    let qbt = match if ipc_only { qbt::Qbt::arm_ipc_only() } else { qbt::Qbt::arm() } {
+        Ok(q) => {
+            println!(
+                "qbt: armed BEFORE preamble ({})",
+                if ipc_only { "ENABLE_IPC only, like the HAL" } else { "CONFIGURE + ENABLE_FD + ENABLE_IPC" }
+            );
+            Some(q)
+        }
+        Err(e) => {
+            println!("qbt: arm FAILED: {e}");
+            None
+        }
+    };
+
+    // CHROOT PARITY: the HAL runs GET_TOUCH_FD_VERSION (0x6d) -> CONFIGURE_TOUCH_FD_V3
+    // (0x70) -> IS_WUHB_CONNECTED (0x64) during init, BEFORE the baseline build. We
+    // deferred CONFIGURE to the capture loop, so the finger-free baseline ran with the
+    // sensor unconfigured -> it imaged one frame and idled. Do the full init here.
+    if ipc_only && std::env::var("NO_EARLY_CONFIG").is_err() {
+        if let Some(qb) = qbt.as_ref() {
+            match qb.get_touch_fd_version() {
+                Ok(_) => println!("qbt: GET_TOUCH_FD_VERSION ok"),
+                Err(e) => println!("qbt: GET_TOUCH_FD_VERSION err: {e}"),
+            }
+            match qb.configure_aoi() {
+                Ok(_) => println!("qbt: early CONFIGURE_TOUCH_FD_V3 (chroot parity)"),
+                Err(e) => println!("qbt: early configure_aoi err: {e}"),
+            }
+            match qb.is_wuhb_connected() {
+                Ok(v) => println!("qbt: IS_WUHB_CONNECTED = {v}"),
+                Err(e) => println!("qbt: IS_WUHB_CONNECTED err: {e}"),
+            }
+        }
+    }
+
+    // WAKELOCK HOLDER: keep the AP awake across the ENTIRE enroll — the preEnroll
+    // BASELINE build as well as the captures. The HAL wraps every sensor read
+    // (including the baseline capture at createSession) in ACQUIRE_WAKELOCK; our
+    // capture loop did too, but the baseline build (preamble) had none, so the AP
+    // idled during it, the acoustic baseline came out noisy, and NO fingerprint
+    // features were ever extracted (158/179 captures returned "no features"). A
+    // dedicated thread re-acquires the 5 s wakelock every 2 s for the whole run.
+    if std::env::var("NO_WLHOLD").is_err() {
+        if let Some(ref qb) = qbt {
+            let wfd = qb.fd();
+            std::thread::spawn(move || {
+                let to: u32 = 5000;
+                loop {
+                    unsafe { libc::ioctl(wfd, 107, &to as *const u32 as *mut libc::c_void); }
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                }
+            });
+            println!("wakelock-holder thread started (AP stays awake through baseline build + captures)");
+        }
+    }
+
+    // CONCURRENT qbt_ipc SERVICER (the HAL's QfpThread/readDevice). strace of the
+    // real qfp-daemon shows a DEDICATED thread blocked on read(/dev/qbt_ipc) that
+    // consumes secure-firmware doorbell events ("\3\0\0\0" etc) CONCURRENTLY while
+    // other threads drive openFramework (0x17b). Our single-threaded enroll sends
+    // openFramework then polls serially, so when the TA signals qbt_ipc during the
+    // framework load nobody reads it and the load stalls (instant false-ready,
+    // ev=-140). Spawn a thread that blocks on qbt_ipc and drains events so the TA's
+    // async framework load can proceed. NO_SERVICER disables it.
+    if std::env::var("NO_SERVICER").is_err() {
+        if let Some(ref qb) = qbt {
+            let ipc_fd = qb.ipc_fd();
+            let qsrv = q.clone();
+            std::thread::spawn(move || {
+                let mut count = 0u64;
+                loop {
+                    // HAL parity: during a capture the QfpThread (our capture loop)
+                    // owns qbt_ipc and ppolls it itself for the frame-ready signal.
+                    // If this servicer consumes that doorbell, the capture never sees
+                    // its frame. We ALWAYS drain the doorbell here (ack-only, no mutex)
+                    // so the sensor FIFO never backs up during a capture's ~3 s buf1
+                    // write -> no -248. CAPTURING only gates the mutex-holding
+                    // retrieveIPC below (which would starve the capture).
+                    // readDevice: POLL (non-blocking) so a late CAPTURING flip can't
+                    // strand us in a blocking read holding the sensor doorbell.
+                    let mut pfd = libc::pollfd { fd: ipc_fd, events: libc::POLLIN, revents: 0 };
+                    let pn = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if pn <= 0 { continue; }
+                    let mut w = [0u8; 4];
+                    let got = unsafe { libc::read(ipc_fd, w.as_mut_ptr() as *mut libc::c_void, 4) };
+                    if got as isize != 4 { continue; }
+                    count += 1;
+                    let _ = i32::from_le_bytes(w);
+                    // CRITICAL (2026-11-29): only ACK the /dev/qbt_ipc doorbell (the
+                    // blocking read above already consumed it) and loop for the next
+                    // one — WITHOUT the Qfs mutex. The old code did retrieveIPC
+                    // (0x15c) here, which locks the Qfs channel; during a capture the
+                    // 0x142 send holds that lock ~3 s while the TA images the frame,
+                    // so the servicer blocked on the lock and STOPPED acking sensor
+                    // doorbells. The sensor firmware's doorbell FIFO then backed up,
+                    // the sensor stalled, and the TA's capture timed out (-248). The
+                    // chroot drains qbt_ipc CONCURRENTLY during the capture. The frame
+                    // itself crosses on the secure SPI, not tipc, so the AP only has
+                    // to keep the kernel doorbell drained — no tipc, no mutex here.
+                    // handleIPCRetrieval (DEFAULT ON, skipped only mid-capture):
+                    // pull the TA's queued IPC message after each sensor doorbell.
+                    // The async framework load advances ONLY when these are drained
+                    // AND acted on: a 0x1d "re-init" message means the HAL must
+                    // re-run openFramework, which is what finally flips the framework
+                    // ACTIVE (0x139 events stop returning -140 / frames gain features).
+                    // Our old servicer discarded the message, so the load never
+                    // completed. NO_SRV_RETRIEVE disables; SRV_RETRIEVE kept as no-op.
+                    if std::env::var("NO_SRV_RETRIEVE").is_err()
+                        && PREAMBLE_DONE.load(std::sync::atomic::Ordering::Relaxed)
+                        && !CAPTURING.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        // retrieveIPCVer: 0x15c.s2 (request) then 0x15c.s1 (read msg)
+                        let mut c2 = vec![0u8; 12];
+                        c2[0..4].copy_from_slice(&0x15cu32.to_le_bytes());
+                        c2[4] = 2;
+                        c2[8..12].copy_from_slice(&tok32().to_le_bytes());
+                        let _ = { qsrv.lock().unwrap().send_raw(&c2, 0x2000) };
+                        let (st, resp) = { qsrv.lock().unwrap().send_raw(&unhex("5c01000001"), 0x2000) };
+                        let nz = resp.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                        if st == 0 && nz > 4 {
+                            // IPC msg = [u32 0][u32 0][u32 count][u8 type]; type 0x1d
+                            // (ReadResultBiometricCBGE) sits at the TRAILING byte, not as
+                            // [1d,0,0,0]. Detect it at the message-type position.
+                            let has_1d = (nz >= 13 && resp[12] == 0x1d)
+                                || (nz >= 1 && resp[nz - 1] == 0x1d);
+                            eprintln!(
+                                "  [servicer] IPC msg #{count} [{nz}B]={} 1d={has_1d}",
+                                hex(&resp[..nz.min(40)])
+                            );
+                            if has_1d {
+                                // The HAL's handleIPCRetrieval queues this CBGE reminder
+                                // (type 0xa) and checkProcessBGE runs the calib task; it
+                                // does NOT re-openFramework. Our old re-open returns -402
+                                // and may be STALLING the TA. Default action now: feed the
+                                // BGE vfs files to the TA (updateFromvfs = 0x139 push, the
+                                // HAL's real read path) so the calib can proceed, then
+                                // leave the TA to continue. SRV_1D=reopen restores the old
+                                // path; SRV_1D=none does nothing.
+                                let mode = std::env::var("SRV_1D").unwrap_or_else(|_| "calib".into());
+                                if mode == "reopen" {
+                                    let mut s3 = unhex("7b01000003000000010000000000000000000000000000000000000000000000000001");
+                                    s3[32..34].copy_from_slice(&tok().to_le_bytes());
+                                    s3[34] = 0x01;
+                                    let (ost, _) = { qsrv.lock().unwrap().send_raw(&s3, 0x1000) };
+                                    eprintln!("  [servicer] 0x1d -> re-openFramework st={ost}");
+                                } else if mode == "calib" {
+                                    // ### ReadResultBiometricCBGE = the TA captured a finger-free
+                                    // acoustic frame and has a CBGE result ready. RETRIEVE it via the
+                                    // calib data-retrieval poll (P2=0x10 P3=0x10c, 25B) — this is how
+                                    // the chroot advances calibrationBgeStep (recipe: cbge-full.bin).
+                                    // Event-driven (one step per 0x1d), NOT hammered. Builds the
+                                    // acoustic baseline -> updFromvfs st=0 -> setPath st=0 -> captures
+                                    // accept. Runs only when !CAPTURING (finger off), matching
+                                    // checkProcessBGEIPCMessageTypes "skip CBGE if finger placed".
+                                    // checkProcessBGEIPCMessageTypes runs QfpThread::execute = the WHOLE
+                                    // QfpCalibTarget cycle per 0x1d (not one poll). Full cbge-full.bin
+                                    // cycle: simple0 + rich x16 + simple1. Retrieving the full result
+                                    // re-triggers the TA to capture the next frame -> next 0x1d.
+                                    let rich = unhex("4f0100000100000001000000100000000c0100000b00000001");
+                                    let simple0 = unhex("4f010000010000000100000000000000040000000b000000");
+                                    let simple1 = unhex("4f010000010000000100000001000000040000000b000000");
+                                    let _ = { qsrv.lock().unwrap().send_raw(&simple0, 0x81000) };
+                                    let mut lastrich = 0i32;
+                                    for _ in 0..16 { lastrich = { qsrv.lock().unwrap().send_raw(&rich, 0x81000).0 }; }
+                                    let _ = { qsrv.lock().unwrap().send_raw(&simple1, 0x81000) };
+                                    eprintln!("  [servicer] 0x1d CBGE -> ran full calib cycle (rich_last={lastrich})");
+                                } else if mode == "feed" {
+                                    for fid in [1u8, 3u8, 6u8] {
+                                        let mut push = vec![0u8; 342];
+                                        push[0..4].copy_from_slice(&0x139u32.to_le_bytes());
+                                        push[4] = 1; push[8] = 1; push[12] = fid; push[16] = 2; push[20] = 1;
+                                        let _ = qsrv.lock().unwrap().send_raw(&push, 0x1000);
+                                    }
+                                    eprintln!("  [servicer] 0x1d -> fed vfs files (updateFromvfs)");
+                                } else {
+                                    eprintln!("  [servicer] 0x1d -> no-op");
+                                }
+                            }
+                        }
+                    }
+                    if count <= 8 || count % 64 == 0 {
+                        eprintln!("  [servicer] drained qbt_ipc doorbell #{count}");
+                    }
+                }
+            });
+            println!("  concurrent qbt_ipc servicer (readDevice->readEvent->updateFromVfs) started");
+        }
+    }
+
+    // readEvent DRAIN thread (HAL thread 170/172 parity). The real HAL keeps a
+    // thread continuously draining the TA's event channel (0x139) — ~171 reads
+    // across a single enroll. The framework only advances / stays active while a
+    // reader is continuously consuming events; our old occasional reads missed the
+    // delivery window, leaving 0x139 pinned at -140 and the captured frames
+    // uncalibrated. Run a concurrent drain from startup through the whole enroll
+    // (preamble + captures). It yields during a capture's long buf1 fill so it does
+    // not starve the capture. NO_READEVENT disables.
+    if std::env::var("NO_READEVENT").is_err() {
+        let qre = q.clone();
+        std::thread::spawn(move || {
+            let mut events = 0u64;
+            loop {
+                if CAPTURING.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    continue;
+                }
+                for ev in [4u8, 1u8, 6u8, 3u8] {
+                    let mut c = unhex("390100000100000001000000040000000200000001");
+                    c[12] = ev;
+                    let (st, r) = qre.lock().unwrap().send_raw(&c, 0x2000);
+                    let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                    if st == 0 && nz > 4 {
+                        events += 1;
+                        if events <= 12 {
+                            eprintln!("  [readEvent] *** 0x139 ev{ev} EVENT st={st} [{nz}B]={}", hex(&r[..nz.min(56)]));
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        println!("readEvent drain thread started (continuous 0x139 ev1/3/4/6)");
+    }
+
+    // The chroot sends 0x17b FIRST — BEFORE OPEN_DEVICE (0x180) — as the session/
+    // framework init that establishes the "container 0 handle 0" context. Our
+    // enrollseq extraction started at 0x180 and MISSED this. Without it the
+    // framework context is never set up, so the enroll never activates
+    // (0x139/0x16f/ev6 return -140). s3 (prepare, 35B) then s1 (result).
+    {
+        let mut s3 = unhex("7b01000003000000010000000000000000000000000000000000000000000000000001");
+        // chroot bytes: 7b010000 03000000 01000000 <24B zero> <tok u16@32> <01@34>
+        let n = s3.len();
+        if n >= 35 {
+            s3[32..34].copy_from_slice(&tok().to_le_bytes());
+            s3[34] = 0x01;
+        }
+        let (st3, r3) = q.lock().unwrap().send_raw(&s3, 0x1000);
+        let (st1, _) = q.lock().unwrap().send_raw(&unhex("7b01000001"), 0x1000);
+        let nz = r3.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+        println!("  0x17b session-init s3={st3} s1={st1} r3[{nz}]={}", hex(&r3[..nz.min(20)]));
+        // SENSOR READINESS WAIT: the chroot polls 0x17b.s1 ~1234x over ~3.5s until
+        // it returns st=0 with the sensor info string ("QFP Sensor:100x110 ...
+        // ASIC ID:..."), i.e. the ultrasonic sensor finished its HW handshake, and
+        // ONLY THEN does OPEN_DEVICE + CBGE. Without this wait the framework is
+        // never ready and every readEvent (0x139) returns -140. Poll until ready.
+        if std::env::var("NO_WAIT_READY").is_err() {
+            let wait_secs: u64 = std::env::var("READY_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+            let mut ready = false;
+            let mut polls = 0u32;
+            while std::time::Instant::now() < deadline {
+                let (st, r) = q.lock().unwrap().send_raw(&unhex("7b01000001"), 0x1000);
+                polls += 1;
+                let rnz = r.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                if st == 0 && rnz > 40 {
+                    if !ready {
+                        let asc: String = r[..rnz.min(96)].iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
+                        println!("  0x17b.s1 SENSOR READY after {polls} polls [{rnz}B]: {asc}");
+                    }
+                    ready = true;
+                    // FORCE_POLL: keep the session alive polling (like the HAL's 3.5s)
+                    // instead of racing ahead; interleave ev1 to catch a transition.
+                    if std::env::var("FORCE_POLL").is_err() {
+                        break;
+                    }
+                    let mut e1 = unhex("390100000100000001000000010000000200000001");
+                    e1[12] = 1;
+                    let (es, er) = q.lock().unwrap().send_raw(&e1, 0x1000);
+                    let enz = er.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                    if es == 0 && enz > 4 {
+                        println!("  >>> ev1 ACTIVATED during sustained poll #{polls} (st=0 [{enz}B]) <<<");
+                        break;
+                    }
+                    if polls % 300 == 0 { println!("    sustained poll #{polls}: ev1 st={es}"); }
+                }
+                if polls <= 2 || polls % 400 == 0 {
+                    println!("    0x17b.s1 poll#{polls} st={st} nz={rnz}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            if !ready {
+                println!("  0x17b.s1 sensor NEVER reported ready in {wait_secs}s ({polls} polls) — sensor HW not initializing");
+            }
+        }
+    }
+
+    // CLEAR STALE preEnroll. A preEnroll (0x150) left open by a prior run PERSISTS in the
+    // TA across soft reboots (its s3 returns -402 "already prepared", and the baseline
+    // then returns -200 with a stale result=1 instead of building status=0 result=0->1
+    // like the chroot). postEnroll (0x153) is the close of the preEnroll pair;
+    // enrollCancel (0x13d) cancels any open enroll. Send them first so the new preEnroll
+    // starts clean and actually BUILDS. NO_CLEAR_STALE disables.
+    if std::env::var("NO_CLEAR_STALE").is_err() {
+        let mut pe = unhex("53010000020000000000");
+        pe[8..10].copy_from_slice(&tok().to_le_bytes());
+        let (p3, _) = q.lock().unwrap().send_raw(&pe, 0x1000);
+        let (p1, _) = q.lock().unwrap().send_raw(&unhex("5301000001"), 0x1000);
+        let mut ec = unhex("3d010000020000000000");
+        ec[8..10].copy_from_slice(&tok().to_le_bytes());
+        let (e3, _) = q.lock().unwrap().send_raw(&ec, 0x1000);
+        let (e1c, _) = q.lock().unwrap().send_raw(&unhex("3d01000001"), 0x1000);
+        println!("  clear-stale: postEnroll 0x153 s3={p3} s1={p1} | enrollCancel 0x13d s3={e3} s1={e1c}");
+    }
+
+    // qfp_init (PARITY with the HAL's startup, device-captured): after openFramework
+    // (0x17b above), the HAL runs loadBGEBins -> updateFromVfs -> postEvent. We were
+    // skipping loadBGEBins (NO_RETRY_INIT), and loadBGEBins is what loads the sensor
+    // UNIT'S factory Background-Estimation bins — the per-pixel calibration the TA
+    // needs to CALIBRATE each raw ultrasonic frame. Without it every captured frame
+    // is uncalibrated and the TA extracts NO fingerprint features (all captures come
+    // back "nofeat" [8]=0x00 instead of the chroot's "acquired" [8]=0x02). The HAL's
+    // loadBGEBins returns -110 (async) but still triggers the load. Default-on.
+    if std::env::var("NO_QFPINIT").is_err() {
+        // loadBGEBinsVer: [0x180][sub u32][uptime-ms token u32][0 u32] (16 B).
+        // CRITICAL PARITY FIX: the HAL's ACTIVATION loadBGEBins uses sub=2 (the
+        // "load stored per-unit CBGE from secure storage" variant), NOT sub=0.
+        // Device-verified from the cold-activation trusty dump: sub=0 returns -110
+        // (timeout, no load) while the HAL's sub=2 completes cleanly (no -110 ack
+        // near it) -> the TA actually loads the factory Background-Estimation /
+        // CBGE calibration. The 3rd u32 is a live uptime-ms token (HAL sent
+        // 0x0ba511 ~= 12.7 min of uptime). Without the CBGE load every frame is
+        // uncalibrated -> nofeat. Gate QFPINIT_SUB lets us A/B it (default 2).
+        let sub: u32 = std::env::var("QFPINIT_SUB").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        // loadBGEBins is RETRIED with progress tracking (HAL strings: "BGE load
+        // attempts exhausted, Bge Bin Loading Progress:%u"). It returns -110 (async /
+        // in-progress); the HAL re-issues it, feeding the BGE vfs files via
+        // updateFromvfs (0x139 push) each round, until status=0 (loaded). We sent it
+        // ONCE -> BGE never loaded -> preEnroll returns -200 (BGE missing) forever.
+        let bge_retry: u32 = std::env::var("BGE_RETRY").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        let bge_delay: u64 = std::env::var("BGE_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(50);
+        let mut lst = -110i32;
+        for attempt in 0..bge_retry {
+            let mut lb = vec![0u8; 16];
+            lb[0..4].copy_from_slice(&0x180u32.to_le_bytes());
+            lb[4..8].copy_from_slice(&sub.to_le_bytes());
+            lb[8..12].copy_from_slice(&tok32().to_le_bytes());
+            let (st, r) = q.lock().unwrap().send_raw(&lb, 0x2000);
+            lst = st;
+            // feed the BGE vfs files so the async load can make progress
+            for fid in [1u8, 3u8, 6u8] {
+                let mut push = vec![0u8; 342];
+                push[0..4].copy_from_slice(&0x139u32.to_le_bytes());
+                push[4] = 1; push[8] = 1; push[12] = fid; push[16] = 2; push[20] = 1;
+                q.lock().unwrap().send_raw(&push, 0x1000);
+            }
+            if attempt < 4 || st == 0 || attempt == bge_retry - 1 {
+                let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                println!("  loadBGE attempt {attempt}: st={st} resp[{nz}B]={}", hex(&r[..nz.min(24)]));
+            }
+            if st == 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(bge_delay));
+        }
+        // postEventVer: [0x160][2][1][5][token]
+        let mut pe = vec![0u8; 52];
+        pe[0..4].copy_from_slice(&0x160u32.to_le_bytes());
+        pe[4] = 2;
+        pe[8] = 1;
+        pe[12] = 5;
+        pe[48..52].copy_from_slice(&tok32().to_le_bytes());
+        let (pst, _) = q.lock().unwrap().send_raw(&pe, 0x1000);
+        println!("  qfp_init: loadBGEBins st={lst} postEvent st={pst} (factory BGE calibration load triggered)");
+    }
+
+    // qfp_init RETRY. The HAL's log: qfp_init FAILS -402 the first time (openFramework
+    // -402, loadBGEBins -110, updateFromVfs magic error), then "instantiate: Retrying
+    // Count: 1" re-runs it while the concurrent QfpThread (our servicer) pulls the
+    // secure-firmware IPC (retrieveIPCVer 0x15c) on qbt_ipc events — and the RETRY
+    // succeeds (getSensorProps version 2, preEnroll -> baseline ready). Re-run the
+    // init (openFramework + loadBGEBins) a few times, checking ev1, so the retry lands
+    // after the servicer has advanced the async framework load.
+    // SERVICER_DRIVE: after the initial openFramework, STEP BACK and let the
+    // concurrent servicer drive the HAL's QfpThread loop (readDevice -> retrieveIPC
+    // -> handleIPCRetrieval: on a 0x1d IPC message it re-runs openFramework). The
+    // main thread must NOT hold the Qfs lock or it starves the servicer, so just
+    // sleep and briefly poll ev1 until the servicer activates the framework.
+    if std::env::var("SERVICER_DRIVE").is_ok() {
+        // Full qfp_init FIRST (openFramework already sent above): loadBGEBins +
+        // updateFromVfs (per file) + postEvent. This is what the HAL does and what
+        // makes the TA emit the 0x1d "re-init" IPC message that the servicer then
+        // handles (re-openFramework), self-sustaining until the framework loads.
+        {
+            let mut lb = vec![0u8; 16];
+            lb[0..4].copy_from_slice(&0x180u32.to_le_bytes());
+            let (lst, _) = q.lock().unwrap().send_raw(&lb, 0x1000);
+            for fid in [1u8, 3u8, 6u8] {
+                let mut push = vec![0u8; 342];
+                push[0..4].copy_from_slice(&0x139u32.to_le_bytes());
+                push[4..8].copy_from_slice(&1u32.to_le_bytes());
+                push[8..12].copy_from_slice(&1u32.to_le_bytes());
+                push[12] = fid;
+                push[16..20].copy_from_slice(&2u32.to_le_bytes());
+                push[20..24].copy_from_slice(&1u32.to_le_bytes());
+                let _ = q.lock().unwrap().send_raw(&push, 0x1000);
+            }
+            // postEventVer (0x160.s2): [0x160][2][1][5][token]
+            let mut pe = vec![0u8; 52];
+            pe[0..4].copy_from_slice(&0x160u32.to_le_bytes());
+            pe[4..8].copy_from_slice(&2u32.to_le_bytes());
+            pe[8..12].copy_from_slice(&1u32.to_le_bytes());
+            pe[12..16].copy_from_slice(&5u32.to_le_bytes());
+            pe[48..52].copy_from_slice(&tok32().to_le_bytes());
+            let (pst, _) = q.lock().unwrap().send_raw(&pe, 0x1000);
+            println!("  SERVICER_DRIVE qfp_init: loadBGE={lst} postEvent={pst} — now letting servicer drive the 0x1d loop");
+        }
+        let secs: u64 = std::env::var("DRIVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let mut active = false;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let (e1, r1) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x1000);
+            let n1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            if e1 == 0 && n1 > 4 {
+                println!("  *** FRAMEWORK ACTIVE (servicer-driven) *** ev1[{n1}B]={}", hex(&r1[..n1.min(80)]));
+                let asc: String = r1[..n1.min(96)].iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
+                println!("      ascii: {asc}");
+                active = true;
+                break;
+            }
+        }
+        if !active {
+            println!("  servicer-drive: ev1 still -140 after {secs}s");
+        }
+        return;
+    }
+    if std::env::var("NO_RETRY_INIT").is_err() {
+        // BASELINE BUILD (from our kernel's SHM_TX dump of the working chroot): the HAL
+        // drives the TA's async framework load + CBGE baseline by HAMMERING these in
+        // tight no-delay loops -> openFramework(0x17b) ~1237x, setPath(0x154) ~699x,
+        // preEnroll(0x150) ~203x. We were doing each ~8x with a 400ms sleep and giving
+        // up ~150x too early, so the async load never completed and the TA never built
+        // the baseline (-> raw-frame dumps / nofeat). Replicate the tight high-count poll.
+        let n: u32 = std::env::var("RETRY_N").ok().and_then(|s| s.parse().ok()).unwrap_or(1400);
+        let delay_ms: u64 = std::env::var("RETRY_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut activated = false;
+        // PREPARE openFramework ONCE (s3), then POLL with s1. The HAL sends s3 ~2x then
+        // hammers s1 (7b01000001) ~1235x. Re-sending s3 each poll returns -402 (can't
+        // re-prepare an already-prepared framework) — THAT was the bug.
+        {
+            let mut s3 = unhex("7b01000003000000010000000000000000000000000000000000000000000000000001");
+            s3[32..34].copy_from_slice(&tok().to_le_bytes());
+            s3[34] = 0x01;
+            let (pst, _) = q.lock().unwrap().send_raw(&s3, 0x1000);
+            println!("  openFw prepare s3={pst}, polling s1 x{n}");
+        }
+        for attempt in 1..=n {
+            // openFramework POLL: s1 (7b01000001) is the actual poll/continue command.
+            let (os1, osr) = q.lock().unwrap().send_raw(&unhex("7b01000001"), 0x1000);
+            let osnz = osr.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            // periodically check if the framework went active (0x139 ev1 != -140).
+            // CHROOT DIFF: the chroot polls openFw.1 x1234 PURE — no readEv interleaved.
+            // We injected 0x139 every 25 polls, which disrupts the async framework load
+            // (dump diff: chroot openFw.1x1234 straight vs our openFw.1x25/readEv/...).
+            // PURE_OPENFW (default ON) skips the interleave so the load completes clean.
+            if std::env::var("NO_PURE_OPENFW").is_ok() && (attempt <= 3 || attempt % 25 == 0) {
+                let (e1, r1) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x1000);
+                let n1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                if attempt <= 3 || attempt % 200 == 0 {
+                    println!("  openFw poll #{attempt}: s1={os1} resp[{osnz}B]={} ev1={e1}[{n1}B]", hex(&osr[..osnz.min(40)]));
+                }
+                if e1 == 0 && n1 > 4 {
+                    println!("  *** FRAMEWORK ACTIVE after {attempt} openFw polls *** ev1={}", hex(&r1[..n1.min(48)]));
+                    activated = true;
+                    break;
+                }
+            }
+            if delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(delay_ms)); }
+        }
+        println!("  openFw poll loop done (activated={activated})");
+
+        // CHROOT ORDER FIX: the chroot does openFw x1237 FIRST, THEN loadBGEBins (the
+        // BGE/CBGE load needs the framework LOADED). We were loading BGE in qfp_init
+        // BEFORE openFw -> -110, CBGE never set up. Load it HERE, framework-loaded, so
+        // preEnroll can actually run the CBGE. sub=2 (activation CBGE-load variant) +
+        // updateFromVfs per file + postEvent, matching the chroot's post-openFw block.
+        if std::env::var("NO_POST_OPENFW_BGE").is_err() {
+            let mut lb = vec![0u8; 16];
+            lb[0..4].copy_from_slice(&0x180u32.to_le_bytes());
+            lb[4..8].copy_from_slice(&2u32.to_le_bytes());
+            lb[8..12].copy_from_slice(&tok32().to_le_bytes());
+            let (lst, lr) = q.lock().unwrap().send_raw(&lb, 0x1000);
+            let lnz = lr.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            for fid in [1u8, 3u8, 6u8] {
+                let mut push = vec![0u8; 342];
+                push[0..4].copy_from_slice(&0x139u32.to_le_bytes());
+                push[4] = 1; push[8] = 1; push[12] = fid; push[16] = 2; push[20] = 1;
+                let _ = q.lock().unwrap().send_raw(&push, 0x1000);
+            }
+            let mut pe = vec![0u8; 52];
+            pe[0..4].copy_from_slice(&0x160u32.to_le_bytes());
+            pe[4] = 2; pe[8] = 1; pe[12] = 5;
+            pe[48..52].copy_from_slice(&tok32().to_le_bytes());
+            let (pst, _) = q.lock().unwrap().send_raw(&pe, 0x1000);
+            println!("  post-openFw loadBGEBins st={lst} resp[{lnz}B]={} postEvent st={pst}", hex(&lr[..lnz.min(24)]));
+        }
+        // COLD CALIBRATION — QfpErieController::QfpCalibTarget::execute. On a cold device
+        // the baseline preEnroll returns -200 ("calibration needed"). The HAL runs the
+        // calib target: init calibAndTest (0x14f) -> calibrate -> updateTovfs (0x158 write
+        // vfs_bge.dat) -> updateFromvfs -> "calibration completed". Our native never ran
+        // this, so the BGE was never built and preEnroll stuck at -200/-11. Run it here.
+        if std::env::var("NO_CALIB").is_err() {
+            // ### BGE CALIBRATION (finger-free CBGE build) — the cold-activation native was
+            // missing entirely. Recipe from cbge-full.bin (chroot cold enroll, finger off):
+            // the HAL runs calibrationBgeStep by HAMMERING the calib DATA-RETRIEVAL poll
+            // 0x14f.s1 with P2=0x10 P3=0x10c (25B) ~76x, interleaved with status polls
+            // P2=0/1 P3=4 (21B). This builds the acoustic baseline -> updFromvfs returns
+            // st=0 (was -140) -> setPath returns st=0 (was -300) -> framework active ->
+            // captures ACCEPT (resp[8]=0x02). Native only ever sent the status poll (P2=0)
+            // once, so the TA no-opped and the CBGE never built. [24:28] of the init IS a
+            // token (f5320000 cold vs 0b330200 warm), so tok32() there is correct.
+            // MUST run FINGER-OFF (checkProcessBGEIPCMessageTypes skips CBGE if finger
+            // placed); this runs before the capture loop, so the sensor is clear.
+            // RECIPE CORRECTION (cbge-full.bin full flow): the CBGE build does NOT run
+            // here (before setPath/enrollBegin). The chroot does only a short calib here
+            // (0x132 + calib.2 + calib.1 x2) then setPath; the real CBGE build (calib
+            // loop, calibrationBgeStep 1-14) runs AFTER enrollBegin, finger off, driven by
+            // 0x1d. So here just send 0x132 (native skipped it) + the short calib init +
+            // 2 status polls, matching the chroot's pre-setPath sequence.
+            let mut p132s2 = unhex("3201000002000000010000002c0000001b0000002100000000000000030000000c000000ea07000004000000500100000000000000000000f432");
+            let n132 = p132s2.len(); p132s2[n132-2..n132].copy_from_slice(&tok().to_le_bytes());
+            let (s132b, _) = q.lock().unwrap().send_raw(&p132s2, 0x1000);
+            let (s132a, _) = q.lock().unwrap().send_raw(&unhex("3201000001000000010000002d0000001b0000002100000000000000030000000c000000ea070000040000005001"), 0x1000);
+            let mut c2 = unhex("4f0100000200000001000000000000000400000000000000ffff0000000000000b000000");
+            c2[24..28].copy_from_slice(&tok32().to_le_bytes());
+            let (cs, _cr0) = q.lock().unwrap().send_raw(&c2, 0x81000);
+            let (p0, _) = q.lock().unwrap().send_raw(&unhex("4f010000010000000100000000000000040000000b000000"), 0x81000);
+            let (p1, _) = q.lock().unwrap().send_raw(&unhex("4f010000010000000100000001000000040000000b000000"), 0x81000);
+            println!("  pre-setPath: 0x132 s2={s132b}/s1={s132a}  calib init={cs} p0={p0} p1={p1}");
+        }
+    }
+
+    // MINIMAL: reproduce the chroot's exact minimal activation path — after the
+    // 0x17b readiness wait, just OPEN_DEVICE then ev1 should already be active
+    // (st=0, VFS event), with NO enroll preamble. Tests whether our big preamble
+    // is what breaks the framework.
+    let minimal = std::env::var("MINIMAL").is_ok();
+    if minimal {
+        // OPEN_DEVICE (0x180.s2) TIMES OUT (-110) until the ultrasonic sensor has
+        // physically spun up. The chroot's 0x17b.s1 stayed pending ~3.5s (sensor
+        // warmup) before OPEN_DEVICE succeeded; our static readiness string returns
+        // instantly, so we must RETRY OPEN_DEVICE with warmup time until it opens.
+        let open_secs: u64 = std::env::var("OPEN_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        let od_deadline = std::time::Instant::now() + std::time::Duration::from_secs(open_secs);
+        let mut sto = -110;
+        let mut tries = 0u32;
+        while std::time::Instant::now() < od_deadline {
+            let mut od = vec![0u8; 12];
+            od[0..4].copy_from_slice(&0x180u32.to_le_bytes());
+            od[4..8].copy_from_slice(&2u32.to_le_bytes());
+            od[8..12].copy_from_slice(&tok32().to_le_bytes());
+            let (st, _) = q.lock().unwrap().send_raw(&od, 0x1000);
+            tries += 1;
+            sto = st;
+            if st != -110 {
+                println!("  MINIMAL OPEN_DEVICE(0x180.s2) st={st} after {tries} tries");
+                break;
+            }
+            // also drain a sensor frame to help the sensor advance, and wait.
+            let _ = qbt.as_ref().and_then(|qb| qb.wait_ipc(500));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if sto == -110 {
+            println!("  MINIMAL OPEN_DEVICE still -110 after {tries} tries ({open_secs}s) — sensor never spun up");
+        }
+        for ev in [1u8, 3u8, 6u8] {
+            let mut e = unhex("390100000100000001000000010000000200000001");
+            e[12] = ev;
+            let (st, r) = q.lock().unwrap().send_raw(&e, 0x1000);
+            let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            let asc: String = r[..nz.min(48)].iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
+            println!("  MINIMAL ev{ev} after OPEN st={st} nz={nz} {asc}");
+        }
+    }
+    // ### FAITHFUL VERBATIM REPLAY of the chroot's complete AP->TA command stream with
+    // its inter-command TIMING (REPLAY_SEQ=<file>, records [u32 gap_ms][u16 len][bytes]
+    // extracted from chroot-trusty.bin up to the finger wait). This replaces the
+    // hand-assembled preamble entirely: every command, exact bytes, exact order, exact
+    // timing — so any remaining divergence from the chroot cannot be a missed/mis-timed
+    // command. Stale tokens/HAT are sent as-is first (tokens are telemetry; 0x152 does
+    // not validate the HAT HMAC per the RE). REPLAY_GAPCAP caps each sleep (ms).
+    let replaying = std::env::var("REPLAY_SEQ").is_ok();
+    if replaying {
+        let path = std::env::var("REPLAY_SEQ").unwrap();
+        let data = std::fs::read(&path).expect("read REPLAY_SEQ");
+        let gapcap: u64 = std::env::var("REPLAY_GAPCAP").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
+        let mut off = 0usize;
+        let mut n = 0u32;
+        while off + 6 <= data.len() {
+            let gap = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as u64;
+            let len = u16::from_le_bytes(data[off + 4..off + 6].try_into().unwrap()) as usize;
+            off += 6;
+            if off + len > data.len() || len < 4 {
+                break;
+            }
+            let cmd = data[off..off + len].to_vec();
+            off += len;
+            if n > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(gap.min(gapcap)));
+            }
+            let cid_ = u32::from_le_bytes([cmd[0], cmd[1], cmd[2], cmd[3]]);
+            let sub_ = if len > 4 { cmd[4] } else { 0 };
+            // The ONLY genuinely-dynamic command: 0x152 verifyEnroll carries a HAT bound
+            // to THIS session's fresh 0x135 challenge. The dump's stale HAT -> -1. Patch
+            // it with a fresh HAT (minted from the challenge the replayed 0x135 just
+            // returned); everything else is replayed verbatim.
+            let (st, r) = if cid_ == 0x152 && hat68.is_some() {
+                let h = hat68.as_ref().unwrap().clone();
+                let blen = if sub_ == 2 { 91 } else { 88 };
+                let mut c = vec![0u8; blen];
+                c[0..4].copy_from_slice(&0x152u32.to_le_bytes());
+                c[4..8].copy_from_slice(&(sub_ as u32).to_le_bytes());
+                if h.len() >= 68 {
+                    c[16..44].copy_from_slice(&h[0..28]);
+                    c[48..88].copy_from_slice(&h[28..68]);
+                }
+                if sub_ == 2 {
+                    c[88..90].copy_from_slice(&tok().to_le_bytes());
+                    c[90] = 0x01;
+                }
+                q.lock().unwrap().send_raw(&c, 0x8000)
+            } else {
+                q.lock().unwrap().send_raw(&cmd, 0x8000)
+            };
+            // capture this session's fresh challenge from 0x135.s1 -> mint the HAT
+            if cid_ == 0x135 && sub_ == 1 {
+                let nz = r.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                println!("  REPLAY #{n} 0x135.s1 st={st} nz={nz} resp={}", hex(&r[..nz.min(24)]));
+                if nz >= 16 {
+                    let ch_bytes = &r[8..16];
+                    let challenge = u64::from_le_bytes(ch_bytes.try_into().unwrap());
+                    if challenge_handle.is_none() {
+                        challenge_handle = Some(ch_bytes.to_vec());
+                    }
+                    match gk::mint_hat(challenge) {
+                        Ok(full) => {
+                            if sid.is_none() && full.len() >= 17 {
+                                sid = Some(full[9..17].to_vec());
+                            }
+                            hat68 = Some(full[skip_ver..].to_vec());
+                            println!("  REPLAY #{n} 0x135 challenge={} -> fresh HAT {}B", hex(ch_bytes), full.len());
+                        }
+                        Err(e) => println!("  REPLAY #{n} 0x135 HAT mint FAILED: {e}"),
+                    }
+                }
+            }
+            if cid_ == 0x152 && sub_ == 1 && st == 0 {
+                let nz = r.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                if nz >= 16 {
+                    handle = Some(r[8..16].to_vec());
+                }
+            }
+            let benign = matches!(st, 0 | -110 | -140 | -200 | -402);
+            if !benign || matches!(cid_, 0x152 | 0x12d | 0x16f | 0x143 | 0x136) {
+                println!("  REPLAY #{n} cmd={cid_:#06x}.{sub_} st={st}");
+            }
+            n += 1;
+        }
+        println!("  REPLAY done: {n} commands sent verbatim with timing (cap {gapcap}ms)");
+    }
     let mut sent_init = false;
     for &i in &order {
+        if minimal || replaying { break; }
+        if i >= preamble_end {
+            continue;
+        }
         let c = &PREAMBLE[i];
         let id = cid(c);
         let sub = unhex(c.d)[4];
@@ -148,8 +1064,68 @@ fn main() {
         // matching the live qfp-daemon flow, so verifyEnroll has a valid context.
         if id == 0x135 && !sent_init {
             sent_init = true;
-            let (sti, _) = q.send_raw(&unhex(ENROLL_INIT_12C), 0x1000);
-            println!("  -> 0x12c.s4 enroll-init sent: st={sti}");
+            eprintln!("[DBG] entered 0x135 block; NO_CBGE_PRECHAL={:?}", std::env::var("NO_CBGE_PRECHAL"));
+            // ### CBGE BASELINE BUILD — must run BEFORE challenge/verifyEnroll/
+            // enrollBegin, NOT after. The trustydump ordered-command correlation
+            // (chroot vs native, finger off) shows the live qfp-daemon runs:
+            //   preEnroll -> retrIPC -> 0x132 -> CALIB x17 -> challenge ->
+            //   verifyEnroll -> enrollBegin -> captures
+            // i.e. the acoustic baseline is built as a STRAIGHT 17-poll calib run
+            // wedged between preEnroll and the first challenge. Our old code ran it
+            // AFTER enrollBegin, event-driven on 0x1d, so the TA only ever advanced
+            // one calibrationBgeStep (1 x 0x1d) then stalled (ev1 -140). Replicate
+            // the chroot exactly: one 0x132 (s2+s1) then simple0 + rich x16 here.
+            if std::env::var("NO_CBGE_PRECHAL").is_err() {
+                // EXACT chroot CBGE build (trustydump idx570-587, wedged between
+                // preEnroll and the challenge): ONE 0x132 sub=1 with the calib-context
+                // header (0c 10 13 01 0d 0c .. 5a01) — NOT the pre-setPath 0x132 variant
+                // (2c 1b 21 ..) I was wrongly replaying — then simple0 + rich x15 +
+                // simple1. The wrong 0x132 set up the wrong calib context so the polls
+                // ran (st=0) but the TA built no baseline (framework stayed -140).
+                let p132 = unhex("3201000001000000010000000c0000001000000013000000010000000d0000000c000000ea070000000000005a01");
+                let (c1, _) = q.lock().unwrap().send_raw(&p132, 0x1000);
+                let simple0 = unhex("4f010000010000000100000000000000040000000b000000");
+                let rich = unhex("4f0100000100000001000000100000000c0100000b00000001");
+                let simple1 = unhex("4f010000010000000100000001000000040000000b000000");
+                let (s0, _) = q.lock().unwrap().send_raw(&simple0, 0x81000);
+                // The chroot spaces its calib polls ~50-110ms apart — that gap is the
+                // AOC imaging a background acoustic frame + the TA processing it. Our old
+                // back-to-back polls all returned -200 ("no frame yet") instantly, so no
+                // frame was ever averaged into the baseline (hollow CBGE -> framework
+                // -140). Pace the polls (~85ms) and keep going until the baseline builds
+                // (rich stops returning -200) or a cap, logging the status distribution.
+                let polls: u32 = std::env::var("CBGE_POLLS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+                let gap_ms: u64 = std::env::var("CBGE_GAP_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(85);
+                let mut lastrich = 0i32;
+                let mut n200 = 0u32;
+                let mut nother = 0u32;
+                let mut first_non200 = String::new();
+                for _ in 0..polls {
+                    lastrich = q.lock().unwrap().send_raw(&rich, 0x81000).0;
+                    if lastrich == -200 {
+                        n200 += 1;
+                    } else {
+                        nother += 1;
+                        if first_non200.is_empty() {
+                            first_non200 = format!("{lastrich}");
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+                }
+                let (s1v, _) = q.lock().unwrap().send_raw(&simple1, 0x81000);
+                println!("  pre-challenge CBGE build: 0x132={c1} simple0={s0} rich: {n200}x(-200) {nother}x(other,first={first_non200}) last={lastrich} simple1={s1v} (paced {gap_ms}ms)");
+            }
+            if std::env::var("SKIP_INIT").is_err() {
+                let mut blob = unhex(ENROLL_INIT_12C);
+                // freshen the uptime-ms token embedded at offset 140 (was captured stale)
+                if std::env::var("FRESH_INIT").is_ok() && blob.len() > 142 {
+                    blob[140..142].copy_from_slice(&tok().to_le_bytes());
+                }
+                let (sti, _) = q.lock().unwrap().send_raw(&blob, 0x1000);
+                println!("  -> 0x12c.s4 enroll-init sent: st={sti}");
+            } else {
+                println!("  -> 0x12c.s4 enroll-init SKIPPED");
+            }
         }
         let (st, r) = if id == 0x152 && hat68.is_some() {
             // The device-captured WORKING verifyEnroll sends BOTH frames:
@@ -175,7 +1151,8 @@ fn main() {
                 println!("       HAT too short ({}B), skipping 0x152", h.len());
                 continue;
             }
-            let len = if sub == 2 { 90 } else { 88 };
+            // s2 = 91B: ...[token2@88][stage=0x01@90]; s1 = 88B (ends at HMAC).
+            let len = if sub == 2 { 91 } else { 88 };
             let mut cmd = vec![0u8; len];
             cmd[0..4].copy_from_slice(&0x152u32.to_le_bytes());
             cmd[4..8].copy_from_slice(&(sub as u32).to_le_bytes());
@@ -191,13 +1168,14 @@ fn main() {
                 }
             }
             if sub == 2 {
-                // s2 session token @88 (2B)
+                // s2 session token @88 (2B) + stage byte 0x01 @90
                 cmd[88..90].copy_from_slice(&tok().to_le_bytes());
-                println!("       SENT 0x152 s2 [90] = {}", hex(&cmd));
+                cmd[90] = 0x01;
+                println!("       SENT 0x152 s2 [91] = {}", hex(&cmd));
             } else {
                 println!("       SENT 0x152 s1 [88] = {}", hex(&cmd));
             }
-            q.send_raw(&cmd, c.b1)
+            q.lock().unwrap().send_raw(&cmd, c.b1)
         } else if id == 0x154 {
             // Point enrollment at an ISOLATED user store so qfs.app uses a
             // FRESH template dir (no existing SID binding) that the first enroll
@@ -208,6 +1186,9 @@ fn main() {
             let mut data = unhex(c.d);
             if c.tok != 9999 && c.tok + 2 <= data.len() {
                 data[c.tok..c.tok + 2].copy_from_slice(&tok().to_le_bytes());
+                if std::env::var("NO_STAGE").is_err() && c.tok + 2 == data.len() {
+                    data.push(0x01);
+                }
             }
             let su = std::env::var("FP_STORE_USER").unwrap_or_else(|_| "0".into());
             let needle = b"/vendor_de/0/";
@@ -223,20 +1204,87 @@ fn main() {
                     }
                 }
             }
-            q.send_raw(&data, c.b1)
+            // The HAL PREPARES setPath (s2) then POLLS the s1 ~696x (device-captured:
+            // 697 setPath cmds over 189ms) until the TA has fully committed the data
+            // path — it is a poll-to-completion like openFramework/preEnroll, not a
+            // one-shot. We were sending the s1 ONCE; the path never finished binding,
+            // so the CBGE had nowhere to persist (persist/nsp stayed 0 B) and preEnroll
+            // sat at EAGAIN. Poll the s1 to completion (SETPATH_N, default 696).
+            if data.get(4) == Some(&1) {
+                // setActiveStoragePath returns -302 = SAP_RETRY_NEEDED (the HAL strings:
+                // "setActiveStoragePath failed, retry after %lld ms" / "Retrying
+                // setActiveStoragePath, retry count"). The storage isn't ready instantly;
+                // the HAL re-issues it with a DELAY until status=0. We polled rapidly
+                // (0 delay) -> stuck at -302 -> preEnroll never leaves -200. Retry with a
+                // delay, re-sending BOTH the s2 prepare (fresh token) and the s1.
+                let retry_n: u32 = std::env::var("SAP_RETRY").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+                let delay: u64 = std::env::var("SAP_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+                // reconstruct the s2 prepare (previous PREAMBLE entry), same path rewrite
+                let mk_s2 = || {
+                    let mut s2 = unhex(PREAMBLE[i - 1].d);
+                    let t = PREAMBLE[i - 1].tok;
+                    if t != 9999 && t + 2 <= s2.len() { s2[t..t + 2].copy_from_slice(&tok().to_le_bytes()); }
+                    if let Some(p) = s2.windows(needle.len()).position(|w| w == needle) { s2[p + 11] = su.as_bytes()[0]; }
+                    s2
+                };
+                let mut res = q.lock().unwrap().send_raw(&data, c.b1);
+                let mut tries = 0u32;
+                while res.0 != 0 && tries < retry_n {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    let s2 = mk_s2();
+                    let _ = q.lock().unwrap().send_raw(&s2, PREAMBLE[i - 1].b1);
+                    res = q.lock().unwrap().send_raw(&data, c.b1);
+                    tries += 1;
+                }
+                println!("  #{i:2} 0x0154 setPath retry x{tries} -> st={}", res.0);
+                res
+            } else {
+                q.lock().unwrap().send_raw(&data, c.b1)
+            }
+        } else if id == 0x135 && sub == 2 {
+            // generateChallenge s2: our enrollseq ships a STALE token here
+            // (tok:9999, no patch) -> returns -402, while the chroot sends a
+            // FRESH uptime-ms token and gets st=0. Freshen the u16 @8.
+            let mut d = unhex(c.d);
+            if d.len() >= 10 {
+                d[8..10].copy_from_slice(&tok().to_le_bytes());
+            }
+            q.lock().unwrap().send_raw(&d, c.b1)
+        } else if id == 0x150 && sub == 2 {
+            // Poll preEnroll (0x150 s2) to COMPLETION (st=0, result 1) before the
+            // preamble continues. The HAL completes the baseline CBGE (~201 polls)
+            // BEFORE verifyEnroll/enrollBegin; running those while preEnroll is still
+            // -200/building leaves the enroll handle unminted (handle=None) and
+            // enrollBegin returns -160. Poll up to PE_POLL_N (default 400, ~4-6s).
+            let pe_n: u32 = std::env::var("PE_POLL_N").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let mut res = q.lock().unwrap().send(c, None);
+            let mut tries = 0u32;
+            while res.0 != 0 && tries < pe_n {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                res = q.lock().unwrap().send_raw(&unhex("5001000002"), c.b1);
+                tries += 1;
+            }
+            println!("  #{i:2} 0x0150 preEnroll polled -> st={} after {tries} polls", res.0);
+            res
         } else {
-            q.send(c, None)
+            q.lock().unwrap().send(c, None)
         };
-        if matches!(id, 0x135 | 0x152 | 0x12d | 0x144) {
+        if std::env::var("LOG_ALL").is_ok() || matches!(id, 0x135 | 0x152 | 0x12d | 0x144) {
             let nz = r.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-            println!("  #{i:2} {id:#06x} s{sub} st={st:<4} RESP[{nz}B]={}", hex(&r[..nz.min(64)]));
+            println!("  #{i:2} {id:#06x} s{sub} st={st:<5} RESP[{nz}B]={}", hex(&r[..nz.min(40)]));
             if id == 0x135 && sub == 1 && nz >= 16 {
                 let ch_bytes = &r[8..16];
                 let challenge = u64::from_le_bytes(ch_bytes.try_into().unwrap());
                 println!("       challenge = {} ({challenge:#018x})", hex(ch_bytes));
+                if challenge_handle.is_none() {
+                    challenge_handle = Some(ch_bytes.to_vec());
+                }
                 match gk::mint_hat(challenge) {
                     Ok(full) => {
                         println!("       native HAT minted: {} bytes = {}", full.len(), hex(&full));
+                        if sid.is_none() && full.len() >= 17 {
+                            sid = Some(full[9..17].to_vec()); // [ver1][challenge8][sid8]
+                        }
                         hat68 = Some(full[skip_ver..].to_vec());
                     }
                     Err(e) => println!("       HAT mint FAILED: {e}"),
@@ -248,41 +1296,524 @@ fn main() {
         } else if st != 0 && st != -110 && st != -402 {
             println!("  #{i:2} cmd={id:#06x} status={st}");
         }
+        // Interleave an ev6 readEvent after each init command — like the chroot's
+        // concurrent readEvent thread — so the TA can deliver framework events as
+        // it processes the init, not only after everything is sent.
+        if std::env::var("INTERLEAVE").is_ok() {
+            let (est, er) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000060000000200000001"), 0x2000);
+            let enz = er.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+            if est == 0 && enz > 4 {
+                println!("  >>> ev6 EVENT after #{i} {id:#06x}: st={est} [{enz}B]={}", hex(&er[..enz.min(48)]));
+            }
+        }
     }
     println!("preamble done (hat_off={hat_off}, skip_ver={skip_ver}). handle = {:?}", handle.as_ref().map(|h| hex(h)));
 
-    // Capture loop: issue one CAPTURE iteration per finger press, read 0x16f progress.
-    println!("\n== CAPTURE LOOP: press+lift your finger; Ctrl-C to stop ==");
-    for round in 0..20 {
-        print!("round {round}: ");
-        io::stdout().flush().ok();
-        let mut prog = String::new();
-        for c in CAPTURE.iter() {
-            let (st, r) = q.send(c, None);
-            let id = cid(c);
-            if id == 0x16f {
-                let nz = r.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-                prog = format!("progress[{nz}B]={}", hex(&r[..nz.min(40)]));
-            } else if id == 0x142 {
-                prog = format!("{prog} cap={st}");
-            }
+    // CBGE BASELINE BUILD. Chrono-confirmed from our kernel's SHM_TX dump of the working
+    // chroot: after createSession/setPath the HAL polls preEnroll (0x150) ~203x over
+    // ~3.5s. Each poll lets the TA accumulate another background frame from the
+    // continuously-imaging sensor into the BGE, until "calibration: baseline ready".
+    // We were sending it ONCE. Loop it. REQUIRES the transducer clock ON (sensor must
+    // image the background). NO_BASELINE_LOOP disables.
+    if std::env::var("NO_BASELINE_LOOP").is_err() {
+        let bn: u32 = std::env::var("BASELINE_N").ok().and_then(|s| s.parse().ok()).unwrap_or(250);
+        let mut bactive = false;
+        // PREPARE preEnroll ONCE (s3), then POLL with s2 (5001000002) — the HAL sends
+        // s3 ~2x then hammers s2 ~201x. Re-sending s3 each poll returns -402.
+        {
+            // HAL preEnroll s3 = 50010000 03000000 <2B token> 01 — ours omitted the
+            // trailing 01. It may be enable_cbge: without it the TA returns "result 1"
+            // instantly (no CBGE run); with it preEnroll should block and run the CBGE.
+            let mut pe3 = unhex("5001000003000000ffff01");
+            pe3[8..10].copy_from_slice(&tok().to_le_bytes());
+            let (p3, p3r) = q.lock().unwrap().send_raw(&pe3, 0x1000);
+            let p3nz = p3r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            println!("  preEnroll prepare s3={p3} resp[{p3nz}B]={}, polling s2 x{bn}", hex(&p3r[..p3nz.min(24)]));
         }
-        println!("{prog}");
+        for i in 1..=bn {
+            let (p2, p2r) = q.lock().unwrap().send_raw(&unhex("5001000002"), 0x1000);
+            let p2nz = p2r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            // -200 IS the HAL's BASELINE-READY signal, not an error. Device-proven
+            // against the working chroot (2026-12-02): its own bridge logs
+            //   "calibration: finished (-200)" -> "calibration: baseline ready"
+            // and QfpThreadPreEnroll::execute logs "preEnrollV2 failed with result
+            // -200" on the SAME successful enroll. The whole -200 chase was a red
+            // herring: the cached acoustic baseline is ready. status 0 w/ result=1
+            // is the fresh-build-complete variant. Either -> ready, stop polling.
+            let result = if p2nz >= 9 { p2r[8] } else { 0 };
+            if p2 == -200 || (p2 == 0 && result == 1) {
+                println!("  *** BASELINE READY after {i} preEnroll polls (s2={p2} result={result}) — matches chroot 'baseline ready' ***");
+                bactive = true;
+                break;
+            }
+            if i <= 3 || i % 25 == 0 {
+                let (e1, r1) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x2000);
+                let n1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                if i <= 3 || i % 50 == 0 {
+                    println!("  preEnroll baseline #{i}: s2={p2} resp[{p2nz}B]={} ev1={e1}[{n1}B]", hex(&p2r[..p2nz.min(40)]));
+                }
+                if e1 == 0 && n1 > 4 {
+                    println!("  *** BASELINE/FRAMEWORK ACTIVE after {i} preEnroll polls *** ev1={}", hex(&r1[..n1.min(56)]));
+                    bactive = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        println!("  preEnroll baseline loop done (active={bactive})");
     }
 
-    // Commit with the handle.
-    if let Some(h) = &handle {
-        println!("\ncommitting enrollment (handle {})...", hex(h));
-        for c in COMMIT.iter() {
-            let id = cid(c);
-            let patch = if id == 0x136 || id == 0x152 {
-                Some((8usize, h.as_slice()))
-            } else {
-                None
-            };
-            let (st, _) = q.send(c, patch);
-            println!("  commit {id:#06x} status={st}");
+    // ============================================================
+    // CAPTURE + FINALIZE — exact working-enroll protocol, device-
+    // captured 2026-11-29 (trustydump + strace of the chroot HAL's
+    // successful enroll id 119).  createSession (0x154 + 0x17d lockout
+    // clear) + enrollBegin (0x12d) ran in the preamble above.  Here:
+    // per finger-down send 0x142 capture then the per-frame reads
+    // 0x139 ev4 / 0x16f / 0x17f / 0x13e.  The TA bumps a good-frame
+    // counter at response offset 24 for acquired-good events
+    // (resp[12]==0x00670957).  When enough frames are in: buildTemplate
+    // (0x143.s2 + 0x143.s1 poll) -> 0x158 -> commit (0x136) -> 0x132/0x14f.
+    // ============================================================
+    let _ = (&handle, &COMMIT, &hat68);
+    let sidv = sid.clone().unwrap_or_default();
+    let chv = challenge_handle.clone().unwrap_or_default();
+    if (sidv.len() < 8 || chv.len() < 8) && std::env::var("IDENTIFY").is_err() {
+        println!("ABORT: preamble did not yield SID({}) / challenge({})", sidv.len(), chv.len());
+        return;
+    }
+    if std::env::var("IDENTIFY").is_ok() {
+        // identify has no 0x135 challenge / SID (no HAT) — that's expected; go straight
+        // to the capture loop + 0x15e match poll.
+        println!("IDENTIFY: skipping SID/challenge requirement (not needed for auth)");
+    }
+    if sidv.len() >= 8 && chv.len() >= 8 {
+        println!("SID={}  challenge={}", hex(&sidv[..8]), hex(&chv[..8]));
+    }
+
+    // PROBE_EXIT: finger-free — right after enrollBegin, read every event channel
+    // and the queued IPC, dump full responses, then exit. Lets us diff OUR TA
+    // state against the chroot's at the identical point without a finger press.
+    if std::env::var("PROBE_EXIT").is_ok() {
+        println!("== PROBE (finger-free enroll-state readback) ==");
+        // SENSOR_WAIT: main thread goes IDLE (no mutex) for N seconds so the concurrent
+        // servicer (readDevice) runs FREE — draining qbt_ipc + retrieveIPC-processing
+        // each background frame, feeding the TA's CBGE baseline, exactly like the
+        // chroot's readDevice threads. Then re-check ev1. If the sensor is imaging
+        // continuously the servicer logs many doorbells here.
+        let sw: u64 = std::env::var("SENSOR_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if sw > 0 {
+            println!("  SENSOR_WAIT: main idle {sw}s, servicer drives baseline...");
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(sw);
+            while std::time::Instant::now() < dl {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let (e1, r1) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x2000);
+                let n1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                if e1 == 0 && n1 > 4 {
+                    println!("  *** FRAMEWORK ACTIVE (sensor-wait) *** ev1[{n1}B]={}", hex(&r1[..n1.min(64)]));
+                    break;
+                }
+            }
         }
+        // ACTIVATION WAIT (finger-free): the preamble's preEnroll has kicked off the
+        // baseline imaging; now give the concurrent servicer time to drain qbt_ipc
+        // doorbells, retrieveIPC, and re-run openFramework on each 0x1d, driving the
+        // async framework load to ACTIVE. CAPTURING stays false so the servicer keeps
+        // retrieveIPC-ing. We also re-poll preEnroll (0x150) periodically to keep the
+        // baseline imaging running (the HAL polls it until the baseline is ready).
+        let wsecs: u64 = std::env::var("ACT_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if wsecs > 0 {
+            // BASELINE IMAGING: send 0x142 captures with NO finger (x=y=0) to make the
+            // sensor image the background. The TA accumulates these frames to build the
+            // per-unit CBGE background model — without it, every real (finger) frame is
+            // uncalibrated -> nofeat. Each capture also raises a qbt_ipc doorbell the
+            // servicer then retrieveIPC/0x1d-services, driving the async load to ACTIVE.
+            let nbase: u32 = std::env::var("BASE_N").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+            // open the capture stream once (0x142.s3)
+            {
+                let mut s3 = unhex(CAPTURE[0].d);
+                if s3.len() >= 36 { s3[28..36].fill(0); }
+                let (ost, _) = q.lock().unwrap().send_raw(&s3, 0x81000);
+                println!("  baseline: 0x142.s3 open st={ost}, firing {nbase} background frames");
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wsecs);
+            let mut active = false;
+            let mut good_base = 0u32;
+            for frame in 0..nbase {
+                if std::time::Instant::now() >= deadline { break; }
+                if let Some(qb) = qbt.as_ref() { qb.acquire_wakelock(5000); }
+                // 0x142.s2 baseline frame, x=y=0 (no finger)
+                let mut cap = unhex("42010000020000000100000000000000000000000100000001000000000000000000000000000000000000000000000000005be3");
+                let n = cap.len();
+                cap[n - 2..n].copy_from_slice(&tok().to_le_bytes());
+                let (cst, cr) = q.lock().unwrap().send_raw(&cap, 0x81000);
+                let acq = cr.get(8).copied().unwrap_or(0);
+                if acq != 0 { good_base += 1; }
+                // read progress/event channels after each baseline frame
+                let (e1, r1) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x2000);
+                let n1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                if frame < 6 || frame % 8 == 0 {
+                    println!("  baseline frame #{frame}: cap st={cst} acq=0x{acq:02x} | ev1 st={e1} [{n1}B]");
+                }
+                if e1 == 0 && n1 > 4 {
+                    println!("  *** FRAMEWORK ACTIVE after {frame} baseline frames *** ev1[{n1}B]={}", hex(&r1[..n1.min(80)]));
+                    active = true;
+                    break;
+                }
+            }
+            println!("  baseline done: good_base={good_base} active={active}");
+        }
+        // UPDATE-TO-VFS (cmd 0x158): the HAL's QfpCommand::updateToVfsInternal PERSISTS
+        // the CBGE calib result (vfs_bge.dat) via 0x158 — the VFS WRITE our native never
+        // did, so vfs_bge stayed EMPTY -> TA uncalibrated -> raw frames -> nofeat. The TA
+        // returns the file bytes in buf1; we write them to disk. s2 prepare = `58010000
+        // 02000000 <uptime-tok>`, s1 poll = `58010000 01000000`. Log first to learn fmt.
+        if std::env::var("UPDATE_VFS").is_ok() {
+            let mut s2 = vec![0u8; 12];
+            s2[0..4].copy_from_slice(&0x158u32.to_le_bytes());
+            s2[4] = 2;
+            s2[8..12].copy_from_slice(&tok32().to_le_bytes());
+            let (p2, pr) = q.lock().unwrap().send_raw(&s2, 0x81000);
+            let pnz = pr.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            println!("  0x158.s2 updateTovfs prepare st={p2} buf1[{pnz}B]={}", hex(&pr[..pnz.min(80)]));
+            for i in 0..16 {
+                let (st, r) = q.lock().unwrap().send_raw(&unhex("5801000001"), 0x81000);
+                let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                println!("  0x158.s1 poll #{i} st={st} buf1[{nz}B]={}", hex(&r[..nz.min(80)]));
+                if st != 0 && st != -11 { break; }
+            }
+        }
+        let probes: &[(&str, &str, u32)] = &[
+            ("0x139 ev1", "390100000100000001000000010000000200000001", 0x2000),
+            ("0x139 ev3", "390100000100000001000000030000000200000001", 0x2000),
+            ("0x139 ev4", "390100000100000001000000040000000200000001", 0x2000),
+            ("0x139 ev6", "390100000100000001000000060000000200000001", 0x2000),
+            ("0x16f.s2 ", "6f010000020000000100000000000000ffff", 0x2000),
+            ("0x16f.s1 ", "6f0100000100000001", 0x2000),
+            ("0x15c.s2 ", "5c01000002000000ffff", 0x2000),
+            ("0x15c.s1 ", "5c01000001", 0x2000),
+            ("0x17f.s1 ", "7f01000001", 0x1000),
+            ("0x13e.s1 ", "3e01000001", 0x1000),
+            ("0x142 cap", "42010000020000000100000000000000000000000100000001000000c7020000b60800000000000000000000000000005be3", 0x81000),
+        ];
+        for round in 0..6 {
+            for (name, d, b1) in probes {
+                let (st, r) = q.lock().unwrap().send_raw(&unhex(d), *b1);
+                let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                let asc: String = r[..nz.min(48)].iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
+                println!("  r{round} {name} st={st:<6} [{nz:3}B] {} |{asc}", hex(&r[..nz.min(40)]));
+            }
+            println!("  ---");
+        }
+        return;
+    }
+
+    // HAL parity: CONFIGURE the AoI now (the HAL does it before the finger) but
+    // DEFER ENABLE_FD until the ultrasonic (qbt_ipc) reports first contact. Arming
+    // finger-detect up front holds the sensor in the wrong mode for imaging.
+    let hal_detect = std::env::var("NO_HAL_DETECT").is_err();
+    let mut fd_enabled = false;
+    if ipc_only {
+        if let Some(qb) = qbt.as_ref() {
+            // Enable FD up front (touch finger-detect must be on for qbt_fd to fire).
+            // The HAL-detect value is in the DUAL-poll below (drain qbt_ipc so the
+            // sensor FIFO never backs up -> no -248), not in deferring ENABLE_FD.
+            match qb.configure_fd() {
+                Ok(_) => { println!("qbt: configure_fd + ENABLE_FD armed (dual-poll qbt_fd+qbt_ipc)"); fd_enabled = true; }
+                Err(e) => println!("qbt: configure_fd FAILED: {e}"),
+            }
+        }
+    } else {
+        fd_enabled = true; // full arm() already enabled FD
+    }
+
+    // ### ENROLL-ACTIVATION POLL — the chroot sends enrollBegin as 0x12d sub=3 (begin)
+    // then sub=2 polled x11 rapidly (chroot-trusty.bin: twelve 0x12d right after
+    // verifyEnroll, before the finger wait). Our trimmed preamble sends 0x12d once, so
+    // the enroll session may never flip active (0x16f framework-state stays -140 through
+    // every capture). Replicate the s3 + s2 x11 burst here, immediately after the
+    // preamble's begin. NO_ENROLL_POLL disables.
+    if !replaying && std::env::var("NO_ENROLL_POLL").is_err() {
+        let beg3 = unhex("2d01000003000000010000000000000030000000");
+        let beg2 = unhex("2d01000002000000010000000000000030000000");
+        let (b3, _) = q.lock().unwrap().send_raw(&beg3, 0x1000);
+        let mut lastb = 0i32;
+        for _ in 0..11 {
+            lastb = q.lock().unwrap().send_raw(&beg2, 0x1000).0;
+        }
+        println!("  enroll-activation poll: 0x12d s3={b3} + s2 x11 last={lastb}");
+    }
+
+    // ### CBGE BUILD (finger OFF) — runs AFTER enrollBegin, BEFORE the captures, exactly
+    // as the chroot does (cbge-full.bin: enrollBegin -> armCap -> commit -> the calib loop
+    // calibrationBgeStep 1-14, then the captures). The TA, now in enroll mode, captures
+    // finger-free acoustic frames and emits 0x1d ReadResultBiometricCBGE per frame; the
+    // servicer (SRV_1D=calib) runs the full calib cycle per 0x1d, advancing the steps.
+    // We WAIT here (finger off) until the baseline is built: the TA stops emitting 0x1d
+    // (ev1 goes st=0) or a fixed window elapses. This is what makes captures ACCEPT.
+    if !replaying && std::env::var("NO_CBGE").is_err() {
+        let wait_secs: u64 = std::env::var("CBGE_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        println!("\n== BUILDING BASELINE (CBGE) — KEEP FINGER OFF the sensor (~{wait_secs}s) ==");
+        let ev1 = unhex("390100000100000001000000010000000200000001");
+        let t0 = std::time::Instant::now();
+        let mut st0_streak = 0u32;
+        while t0.elapsed().as_secs() < wait_secs {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let (e, _) = q.lock().unwrap().send_raw(&ev1, 0x2000);
+            if e == 0 { st0_streak += 1; } else { st0_streak = 0; }
+            if t0.elapsed().as_millis() % 5000 < 520 {
+                println!("  CBGE build: ev1 st={e} ({}s)", t0.elapsed().as_secs());
+            }
+            // built once ev1 has been st=0 for a few consecutive polls (baseline settled)
+            if st0_streak >= 4 { println!("  *** CBGE BASELINE BUILT (ev1 st=0 stable) after {}s ***", t0.elapsed().as_secs()); break; }
+        }
+    }
+
+    // IDENTIFY (auth) mode: the identify preamble (0x145 begin + CBGE, NO HAT/verifyEnroll —
+    // replayed via REPLAY_SEQ=identify-preamble.seq) has run; now capture a finger via the
+    // SAME proven qbt_fd path as enroll, and after each frame poll 0x15e (the match query).
+    let identify = std::env::var("IDENTIFY").is_ok();
+    // target = percent-done (the TA's enroll progress reaches ~95-100 at completion).
+    let target: u32 = std::env::var("WANT_GOOD").ok().and_then(|s| s.parse().ok()).unwrap_or(if identify { 250 } else { 95 });
+    let max_rounds: u32 = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(4000);
+    // Preamble + pre-challenge CBGE build are done: now let the servicer serve the TA's
+    // IPC-retrieval requests between captures (it stayed doorbell-ack-only until here).
+    PREAMBLE_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+    println!("\n== CAPTURE LOOP: press+lift your finger, repositioning slightly, until done (target {target}%) ==");
+
+    // ASYNC_CAP: match the Android HAL's capture model exactly (strace-verified):
+    //   acquire_wakelock; alloc buf0=4096 + buf1=4096; send 0x142 (32B doorbell);
+    //   read "ABCD" (4B ack); free; release_wakelock; ppoll([qbt_fd,eventfd,qbt_ipc])
+    //   for the frame-ready signal; THEN another thread reads the acquisition event
+    //   (0x139). The key deltas from our old model: buf1 is 4096 (0x1000) NOT 0x81000
+    //   (the 516 KB frame crosses the secure SPI, the AP never sees it), and the
+    //   result is signalled on qbt_ipc AFTER the ack — we must wait for it before
+    //   reading 0x139, instead of treating the synchronous 0x142 reply as the frame.
+    let async_cap = std::env::var("ASYNC_CAP").is_ok();
+    if async_cap { println!("ASYNC_CAP: HAL-parity capture (buf1=0x1000, qbt_ipc-gated, ev-read result)"); }
+    let mut first = true;
+    let mut prepared = false;
+    let mut good = 0u32;
+    let mut round = 0u32;
+    while good < target && round < max_rounds {
+        round += 1;
+        // Hold a PM wakelock so the AP stays awake through the TA's secure
+        // ultrasonic read — the HAL wraps every capture in QBT_ACQUIRE/RELEASE
+        // _WAKELOCK (ioctl 0x6b/0x6c on qbt_fd). Without it the sensor delivers
+        // no frame (0x142 -> -248) and the enroll session reports no progress
+        // (0x16f -> -140). Re-acquired each loop so the 5 s timeout never lapses.
+        // HAL detection model: THIS thread owns qbt_ipc for the whole capture loop
+        // and drains it itself (so the sensor FIFO never backs up -> no -248), while
+        // also using it as the acoustic first-contact trigger. Servicer stays paused.
+        CAPTURING.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(qb) = qbt.as_ref() {
+            qb.acquire_wakelock(5000);
+        }
+        let (x, y, state) = if hal_detect {
+            // ppoll qbt_fd + qbt_ipc together. First contact arrives on qbt_ipc
+            // (ultrasonic); enable FD then, and read the touch (x,y) off qbt_fd.
+            let (ipc_fired, ev) = qbt.as_ref().map(|qb| qb.wait_either(200)).unwrap_or((false, None));
+            if ipc_fired && !fd_enabled {
+                if let Some(qb) = qbt.as_ref() {
+                    let _ = qb.enable_fd();
+                }
+                fd_enabled = true;
+                println!("  qbt_ipc first contact -> ENABLE_FD");
+            }
+            match ev {
+                Some(e) if e.2 != qbt::FINGER_UP => e,
+                _ => continue,
+            }
+        } else {
+            let ev = qbt.as_ref().and_then(|qb| qb.poll_event(150).ok().flatten());
+            match ev {
+                Some(e) if e.2 != qbt::FINGER_UP => e,
+                _ => continue,
+            }
+        };
+        // The ultrasonic FRAME (~516 KB) is written by the TA into the shared reply
+        // buffer; the chroot allocates a 0x81000 (528384 B) dma-buf per capture.
+        let cap_b1: u32 = std::env::var("CAP_B1").ok().and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(if async_cap { 0x1000 } else { 0x81000 });
+        // PARITY: the chroot sends 0x142.s3 (open capture) then 0x142.s2 (first
+        // frame) BACK-TO-BACK on the first finger-down; we were sending s3 on one
+        // finger-down and the first s2 on the NEXT, breaking the open/first-frame
+        // pairing. Send s3 then s2 immediately; every later frame is s2.
+        if first {
+            let mut s3 = unhex(CAPTURE[0].d);
+            if s3.len() >= 36 {
+                s3[28..32].copy_from_slice(&(x as u32).to_le_bytes());
+                s3[32..36].copy_from_slice(&(y as u32).to_le_bytes());
+            }
+            q.lock().unwrap().send_raw(&s3, cap_b1);
+            first = false;
+        }
+        // DEVICE-DIFF (2026-12-02, ENROLL-working-20261129 vs ours): the WORKING
+        // 0x142 sub=2 is 51 bytes = [..][token u16 @48][0x01 @50]; ours was 50 bytes
+        // (token at [48..50], NO trailing 0x01). The missing 0x01 @50 is the
+        // "commit/accept this frame into the enroll" flag — without it the TA returns
+        // resp[8]=0xfe (rej) on EVERY frame (good never climbs). Working responses with
+        // the 0x01 present = resp `00000000 02000000 0201 <pct> ..` pct 5,10,15,20...
+        let mut cap = unhex("42010000020000000100000000000000000000000100000001000000c7020000b60800000000000000000000000000005be301");
+        cap[48..50].copy_from_slice(&tok().to_le_bytes());
+        cap[28..32].copy_from_slice(&(x as u32).to_le_bytes());
+        cap[32..36].copy_from_slice(&(y as u32).to_le_bytes());
+        let (cst, cresp) = q.lock().unwrap().send_raw(&cap, cap_b1);
+
+        if async_cap {
+            // HAL parity: the 0x142 only triggers. Release the wakelock (the HAL does,
+            // right after the ABCD ack), then ppoll qbt_ipc for the sensor firmware's
+            // frame-ready doorbell before reading the acquisition event. CAPTURING is
+            // set, so the servicer is paused and this thread owns qbt_ipc.
+            if let Some(qb) = qbt.as_ref() { qb.release_wakelock(); }
+            let ipc = qbt.as_ref().and_then(|qb| qb.wait_ipc(2500));
+            // read the acquisition event (0x139 ev4 then ev1) + progress (0x16f.s1)
+            let (e4s, e4r) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000040000000200000001"), 0x2000);
+            let e4nz = e4r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            let (e1s, e1r) = q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x2000);
+            let e1nz = e1r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            let (pfs, pfr) = q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x2000);
+            let pfnz = pfr.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            // acquisition can show up in the 0x142 reply (cresp[8]==0x02) OR in a real
+            // 0x139 event now that we waited for the frame. Track both.
+            let cacq = cresp.len() >= 11 && cresp[8] == 0x02;
+            let eacq = e4s == 0 && e4nz > 8 && e4r.get(8) == Some(&0x02);
+            let prog = if cresp.len() >= 11 { cresp[10] as u32 } else { 0 };
+            if (cacq || eacq) && prog > good && prog <= 100 { good = prog; }
+            let tag = if cacq || eacq { "ACQ" } else if cresp.get(8) == Some(&0xfe) { "rej" } else { "nofeat" };
+            println!("r{round:4} ASYNC ({x},{y}) cap={cst} {tag} cresp8={:02x?} prog={prog} good={good} | ipc={ipc:?} ev4={e4s}[{e4nz}]={} ev1={e1s}[{e1nz}]={} 16f={pfs}[{pfnz}]={}",
+                cresp.get(8), hex(&e4r[..e4nz.min(28)]), hex(&e1r[..e1nz.min(28)]), hex(&pfr[..pfnz.min(24)]));
+            if identify {
+                // identify match poll: 0x15e.s2 (token) then 0x15e.s1 (result). The
+                // chroot auth polls this per frame; a match shows in the s1 response.
+                let mut m2 = unhex("5e010000020000000000000000000000000002");
+                m2[16..18].copy_from_slice(&tok().to_le_bytes());
+                let (i2, _) = q.lock().unwrap().send_raw(&m2, 0x8000);
+                let (i1, ir) = q.lock().unwrap().send_raw(&unhex("5e01000001"), 0x8000);
+                let inz = ir.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+                println!("       0x15e match: s2={i2} s1={i1} [{inz}B]={}", hex(&ir[..inz.min(40)]));
+                if i1 == 0 && inz >= 8 {
+                    println!("\n*** IDENTIFY MATCH *** 0x15e s1=0 [{inz}B]={}", hex(&ir[..inz.min(40)]));
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // per-frame reads (exact order): 0x139 ev4, [s2 prepares once], 0x16f.s1, 0x17f.s1, 0x13e.s1
+        q.lock().unwrap().send_raw(&unhex("390100000100000001000000040000000200000001"), 0x2000);
+        if !prepared {
+            let mut a = unhex("6f010000020000000100000000000000ffff");
+            let n = a.len();
+            a[n - 2..n].copy_from_slice(&tok().to_le_bytes());
+            q.lock().unwrap().send_raw(&a, 0x2000);
+            let mut b = unhex("7f01000002000000ffff");
+            let n = b.len();
+            b[n - 2..n].copy_from_slice(&tok().to_le_bytes());
+            q.lock().unwrap().send_raw(&b, 0x1000);
+            let mut c = unhex("3e010000020000000000000000000000ffff");
+            let n = c.len();
+            c[n - 2..n].copy_from_slice(&tok().to_le_bytes());
+            q.lock().unwrap().send_raw(&c, 0x1000);
+            prepared = true;
+        }
+        let (pst, pr) = q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x2000);
+        q.lock().unwrap().send_raw(&unhex("7f01000001"), 0x1000);
+        q.lock().unwrap().send_raw(&unhex("3e01000001"), 0x1000);
+        // PARITY: the chroot's readEvent thread does a SECOND drain round per frame
+        // and reads 0x139 ev1 (the enroll acquired-event channel) — not just ev4.
+        // Draining ev1 + the second round is what lets the TA advance each frame's
+        // acquisition instead of leaving it in the "no-feature" (resp[8]=0) state.
+        q.lock().unwrap().send_raw(&unhex("390100000100000001000000040000000200000001"), 0x2000);
+        q.lock().unwrap().send_raw(&unhex("390100000100000001000000010000000200000001"), 0x2000);
+        q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x2000);
+
+        // Progress is in the 0x142 CAPTURE RESPONSE, not 0x16f (which returns -140
+        // here). Device-verified vs the chroot (ENROLL-working2): a good acquisition
+        // is resp[8]==0x02 with resp[10] = percent-done (5,10,15,...,95); resp[8]==0xfe
+        // (fefd) is a rejected frame (too fast/duplicate); resp[8]==0x00 is a frame
+        // captured with NO fingerprint features (bad acoustic baseline). We track the
+        // max percent-done and finish near 100.
+        let _ = pst;
+        let acq = cresp.len() >= 11 && cresp[8] == 0x02;
+        let prog = if cresp.len() >= 11 { cresp[10] as u32 } else { 0 };
+        if acq && prog > good && prog <= 100 {
+            good = prog;
+        }
+        let tag = if acq { "ACQ" } else if cresp.len() >= 9 && cresp[8] == 0xfe { "rej" } else { "nofeat" };
+        println!("r{round:4}: finger=({x},{y}) st={state} cap={cst} {tag} prog={prog} good={good}");
+        if identify {
+            // identify match poll: 0x15e.s2 (token) then 0x15e.s1 (result). The chroot
+            // auth polls this after frames; a match should show in the s1 response.
+            let mut m2 = unhex("5e010000020000000000000000000000000002");
+            m2[16..18].copy_from_slice(&tok().to_le_bytes());
+            let (i2, _) = q.lock().unwrap().send_raw(&m2, 0x8000);
+            let (i1, ir) = q.lock().unwrap().send_raw(&unhex("5e01000001"), 0x8000);
+            let inz = ir.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            println!("       0x15e match: s2={i2} s1={i1} [{inz}B]={}", hex(&ir[..inz.min(40)]));
+            if i1 == 0 && inz >= 8 {
+                println!("\n*** IDENTIFY MATCH *** 0x15e s1=0 [{inz}B]={}", hex(&ir[..inz.min(40)]));
+                break;
+            }
+        }
+    }
+    if identify {
+        println!("\n=== IDENTIFY done (match result in the 0x15e polls above; no enroll finalize) ===");
+        return;
+    }
+    println!("\ncaptured good={good} frames -> finalize (chroot: armCap + 0x16f + commit)");
+
+    // Chroot finalize (cbge-full.bin idx47-52, right after the last enrollBegin burst):
+    // armCap(0x144.s2+s1) -> 0x16f(s2+s1) -> commit(0x136 with handle). NO buildTemplate
+    // (0x143) and NO 0x158 — those were MY additions; 0x143 returns -160 and falsely
+    // blocked completion even though the commit succeeds. The commit 0x136.s1 carries the
+    // real status.
+    let mut ac2 = unhex("4401000002000000ffff");
+    let acn = ac2.len();
+    ac2[acn - 2..acn].copy_from_slice(&tok().to_le_bytes());
+    let (ac2st, _) = q.lock().unwrap().send_raw(&ac2, 0x1000);
+    let (ac1st, _) = q.lock().unwrap().send_raw(&unhex("4401000001"), 0x1000);
+    let mut pg2 = unhex("6f0100000200000001000000000000000000");
+    let pgn = pg2.len();
+    pg2[pgn - 2..pgn].copy_from_slice(&tok().to_le_bytes());
+    let (pg2st, _) = q.lock().unwrap().send_raw(&pg2, 0x1000);
+    let (pg1st, _) = q.lock().unwrap().send_raw(&unhex("6f0100000100000001"), 0x1000);
+    println!("  armCap s2={ac2st}/s1={ac1st}  0x16f s2={pg2st}/s1={pg1st}");
+    let built = 0i32; // no buildTemplate in the chroot finalize
+
+    // --- commit: 0x136.s2 (challenge) then 0x136.s1 ---
+    let mut m2 = Vec::new();
+    m2.extend_from_slice(&0x136u32.to_le_bytes());
+    m2.extend_from_slice(&2u32.to_le_bytes());
+    m2.extend_from_slice(&chv[..8]);
+    m2.extend_from_slice(&tok().to_le_bytes());
+    m2.push(0x01);
+    let (ms2, _) = q.lock().unwrap().send_raw(&m2, 0x1000);
+    let mut m1 = Vec::new();
+    m1.extend_from_slice(&0x136u32.to_le_bytes());
+    m1.extend_from_slice(&1u32.to_le_bytes());
+    m1.extend_from_slice(&chv[..8]);
+    let (ms1, _) = q.lock().unwrap().send_raw(&m1, 0x1000);
+    println!("  0x136 COMMIT: s2={ms2} s1={ms1}  (challenge {})", hex(&chv[..8]));
+
+    // --- post-commit stats (best-effort, captured bytes): 0x132, 0x14f ---
+    q.lock().unwrap().send_raw(&unhex("5c01000001"), 0x1000);
+    let (p132b, _) = q.lock().unwrap().send_raw(&unhex("32010000020000000100000081000000070000002a000000010000001e0000000b000000ea070000010000004d0100000000000000000000013302"), 0x1000);
+    let (p132a, _) = q.lock().unwrap().send_raw(&unhex("3201000001"), 0x1000);
+    let (p14fb, _) = q.lock().unwrap().send_raw(&unhex("4f01000002000000010000000000000004000000000000000b330200000000000b"), 0x1000);
+    let mut p14fa = -1;
+    for _ in 0..200 {
+        let (st, _) = q.lock().unwrap().send_raw(&unhex("4f010000010000000100000000000000040000000b"), 0x1000);
+        p14fa = st;
+        if st == 0 {
+            break;
+        }
+    }
+    println!("  0x132: s2={p132b} s1={p132a}   0x14f: s2={p14fb} s1={p14fa}");
+
+    let _ = built;
+    if ms1 == 0 || ms2 == 0 {
+        println!("\n*** ENROLL COMMITTED — {good} frames accumulated + committed (0x136 s1={ms1}) ***");
+    } else {
+        println!("\nenroll NOT complete: commit s2={ms2} s1={ms1} (good={good})");
     }
     println!("done.");
 }

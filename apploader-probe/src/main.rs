@@ -40,8 +40,17 @@ fn main() {
         println!("load failed (apploader error {error})");
     }
 
-    match Channel::connect(QFS_PORT) {
-        Ok(_) => println!("CONNECTED to {QFS_PORT} - fingerprint TA reachable natively!"),
-        Err(e) => println!("{QFS_PORT} connect: {e}"),
+    // The qfs TA is SINGLE-CLIENT and begins loading its framework from secure
+    // storage on the first client connect. Verifying here by connecting then
+    // immediately dropping the channel can abort that load, so the real client
+    // (enroll) then sees a half-initialised TA. Skip the verify connect unless
+    // explicitly asked, so enroll is the SOLE and FIRST qfs client.
+    if std::env::var("QFS_VERIFY").is_ok() {
+        match Channel::connect(QFS_PORT) {
+            Ok(_) => println!("CONNECTED to {QFS_PORT} - fingerprint TA reachable natively!"),
+            Err(e) => println!("{QFS_PORT} connect: {e}"),
+        }
+    } else {
+        println!("qfs.app loaded (verify-connect skipped; enroll is sole client)");
     }
 }

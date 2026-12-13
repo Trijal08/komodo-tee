@@ -68,6 +68,23 @@ impl Channel {
     pub fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.file.read(buf)
     }
+
+    /// Like recv, but poll()s the fd with a timeout first so a non-responding TA
+    /// command (no completion message) can't block the caller forever. Returns
+    /// ErrorKind::TimedOut on timeout. Used by the command replayer so one bad
+    /// command can't wedge the whole sequence.
+    pub fn recv_timeout(&mut self, buf: &mut [u8], ms: i32) -> io::Result<usize> {
+        let mut pfd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if r <= 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "recv timeout"));
+        }
+        self.file.read(buf)
+    }
 }
 
 impl AsRawFd for Channel {
@@ -114,7 +131,7 @@ struct TipcSendMsgReq {
 
 /// Allocate a dma-buf from the system heap and fill it with `data`.
 pub fn dmabuf_with(data: &[u8]) -> io::Result<OwnedFd> {
-    let heap = OpenOptions::new().read(true).write(true).open(DMA_HEAP)?;
+    let heap = OpenOptions::new().read(true).open(DMA_HEAP)?;
     let mut alloc = DmaHeapAllocData {
         len: data.len() as u64,
         fd: 0,
@@ -192,7 +209,7 @@ pub struct DmaBuf {
 impl DmaBuf {
     /// Allocate a zeroed, mapped dma-buf of `len` bytes from the system heap.
     pub fn alloc(len: usize) -> io::Result<DmaBuf> {
-        let heap = OpenOptions::new().read(true).write(true).open(DMA_HEAP)?;
+        let heap = OpenOptions::new().read(true).open(DMA_HEAP)?;
         let mut req = DmaHeapAllocData {
             len: len as u64,
             fd: 0,

@@ -2134,7 +2134,7 @@ fn main() {
         // memcpys the 0x50-byte aligned auth_token to thread+0x40; execute passes
         // [thread+0x50]). In that layout +0x10 is user_id, the secure user id: the
         // stock verifyEnroll 0x152 capture carries the same struct at @8 with the SID
-        // 0000000000000000 at @24. So the template is committed to the SID.
+        // at @24. So the template is committed to the SID.
         let mut sid8 = [0u8; 8];
         if sidv.len() >= 8 {
             sid8.copy_from_slice(&sidv[..8]);

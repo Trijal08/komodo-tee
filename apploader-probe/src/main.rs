@@ -36,11 +36,14 @@ fn main() {
     let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
     let error = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     println!("apploader resp: cmd={cmd:#x} error={error}");
-    if cmd == (APPLOADER_CMD_LOAD | APPLOADER_RESP_BIT) && error == 0 {
-        println!("qfs.app LOADED natively");
-    } else {
-        println!("load failed (apploader error {error})");
+    // apploader errors (trusty apploader.h): 0 OK, 6 ALREADY_EXISTS (loaded earlier
+    // this boot: fine, keeps re-runs idempotent), anything else is a real failure
+    // and must fail the bring-up so systemd can retry it.
+    if cmd != (APPLOADER_CMD_LOAD | APPLOADER_RESP_BIT) || !(error == 0 || error == 6) {
+        println!("load failed (apploader cmd {cmd:#x} error {error})");
+        std::process::exit(1);
     }
+    println!("{}", if error == 6 { "qfs.app already loaded" } else { "qfs.app LOADED natively" });
 
     // The qfs TA is SINGLE-CLIENT and begins loading its framework from secure
     // storage on the first client connect. Verifying here by connecting then

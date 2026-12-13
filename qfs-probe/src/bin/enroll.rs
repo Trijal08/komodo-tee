@@ -1802,10 +1802,11 @@ fn main() {
             let mut ic = unhex(ENROLL_INIT_12C);
             ic[148..152].copy_from_slice(&(x as u32).to_le_bytes());
             ic[152..156].copy_from_slice(&(y as u32).to_le_bytes());
-            let up_ms: u32 = std::fs::read_to_string("/proc/uptime").ok()
-                .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-                .map(|v| (v * 1000.0) as u32).unwrap_or(0);
-            ic[168..172].copy_from_slice(&up_ms.to_le_bytes());
+            // qfp_touchinfo[0]+32 = u64 touch time in CLOCK_MONOTONIC ms (the stock
+            // HAL's QfpThread::getTimeMs is clock_gettime(CLOCK_MONOTONIC), as is the
+            // qbt driver's finger-event stamp). This used /proc/uptime = BOOTTIME,
+            // which runs ahead of MONOTONIC by all time spent suspended.
+            ic[168..176].copy_from_slice(&mono_ms().to_le_bytes());
             ic[4..8].copy_from_slice(&2u32.to_le_bytes());
             let (i2, r2) = q.lock().unwrap().send_raw(&ic, 0x8000);
             ic[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -2031,7 +2032,7 @@ fn main() {
         c.extend_from_slice(&0x143u32.to_le_bytes());
         c.extend_from_slice(&2u32.to_le_bytes());
         c.extend_from_slice(&sid8);
-        c.extend_from_slice(&uptime_ms().to_le_bytes());
+        c.extend_from_slice(&mono_ms().to_le_bytes());
         let (cs2, cs1, cr) = mgr_two_phase(&q, c);
         println!("  enrollCommit 0x143: s2={cs2} s1={cs1} reply={}  (sid {})", hex(&cr), hex(&sid8));
         committed = cs1 == 0 || (cs2 == 0 && cs1 == -402);
@@ -2161,14 +2162,6 @@ fn enrolled_fingers(q: &std::sync::Arc<std::sync::Mutex<Qfs>>, enrollee: &str) -
         .collect()
 }
 
-/// CLOCK_BOOTTIME-ish ms (the stock HAL stamps commands with QfpThread::getTimeMs).
-fn uptime_ms() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-        .map(|v| (v * 1000.0) as u64)
-        .unwrap_or(0)
-}
 
 /// CLOCK_MONOTONIC in ms: the clock the qbt driver stamps finger events with
 /// (ktime_get_ts64), used for qfp_touchinfo timestamps.

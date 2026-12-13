@@ -31,6 +31,8 @@ fn put_u32(v: &mut Vec<u8>, x: u32) {
 // ~3 s secure-SPI image and stall the sensor doorbell FIFO -> -248). Outside
 // captures (the whole activation/pre-enroll phase) the servicer DOES retrieveIPC
 // to drive the async framework load's 0x1d re-init loop.
+/// While true the wakelock-holder thread keeps the AP awake (preamble, enroll).
+static WL_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // The concurrent qbt_ipc servicer must NOT issue qfs sends (retrieveIPC 0x15c) during
 // the preamble: a single-threaded qfs-probe runs the whole init + setPath st=0 cleanly,
@@ -438,7 +440,9 @@ fn main() {
             std::thread::spawn(move || {
                 let to: u32 = 5000;
                 loop {
-                    unsafe { libc::ioctl(wfd, 107, &to as *const u32 as *mut libc::c_void); }
+                    if WL_HOLD.load(std::sync::atomic::Ordering::Relaxed) {
+                        unsafe { libc::ioctl(wfd, 107, &to as *const u32 as *mut libc::c_void); }
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2000));
                 }
             });
@@ -1731,6 +1735,13 @@ fn main() {
     // replayed via REPLAY_SEQ=identify-preamble.seq) has run; now capture a finger via the
     // SAME proven qbt_fd path as enroll, and after each frame poll 0x15e (the match query).
     let identify = std::env::var("IDENTIFY").is_ok();
+    // IDENT_SERVE=1 (komodo-fp-bridge): after each verdict keep the TA session and wait
+    // on stdin for the next AUTH (or CANCEL / QUIT), instead of exiting.
+    let serve = identify && std::env::var("IDENT_SERVE").is_ok();
+    if identify {
+        // the preamble/baseline needed the AP held awake; waiting for a finger does not
+        WL_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // target = percent-done (the TA's enroll progress reaches ~95-100 at completion).
     let target: u32 = std::env::var("WANT_GOOD").ok().and_then(|s| s.parse().ok()).unwrap_or(if identify { 250 } else { 100 });
     let max_rounds: u32 = std::env::var("FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(4000);
@@ -1766,8 +1777,34 @@ fn main() {
         // and drains it itself (so the sensor FIFO never backs up -> no -248), while
         // also using it as the acoustic first-contact trigger. Servicer stays paused.
         CAPTURING.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(qb) = qbt.as_ref() {
-            qb.acquire_wakelock(5000);
+        // Enroll keeps the AP awake for its whole (interactive, short) run. Identify can
+        // wait indefinitely — the lock screen keeps a verify open the whole time the
+        // phone is locked — so it takes the wakelock per capture only (below), leaving
+        // the AP free to suspend while nobody touches the sensor.
+        if !identify {
+            if let Some(qb) = qbt.as_ref() {
+                qb.acquire_wakelock(5000);
+            }
+        }
+        // SERVE: a "CANCEL" line on stdin abandons the current attempt
+        if serve && stdin_line_ready() {
+            let mut l = String::new();
+            let _ = std::io::stdin().read_line(&mut l);
+            match l.trim() {
+                "CANCEL" => {
+                    println!("IDENT CANCELLED");
+                    if !serve_wait(&qbt) {
+                        std::process::exit(0);
+                    }
+                    ident_n = 0;
+                    ident_fails = 0;
+                    round = 0;
+                    println!("== CAPTURE LOOP: press+lift your finger (identify, serve mode) ==");
+                    continue;
+                }
+                "QUIT" | "" => std::process::exit(0),
+                _ => {}
+            }
         }
         let (x, y, state) = if hal_detect {
             // ppoll qbt_fd + qbt_ipc together. First contact arrives on qbt_ipc
@@ -1799,76 +1836,101 @@ fn main() {
         // @168 uptime-ms token, @216 stage 0x02. Response = match_response (decoded
         // empirically from this dump).
         if identify {
-            let mut ic = unhex(ENROLL_INIT_12C);
-            ic[148..152].copy_from_slice(&(x as u32).to_le_bytes());
-            ic[152..156].copy_from_slice(&(y as u32).to_le_bytes());
-            // qfp_touchinfo[0]+32 = u64 touch time in CLOCK_MONOTONIC ms (the stock
-            // HAL's QfpThread::getTimeMs is clock_gettime(CLOCK_MONOTONIC), as is the
-            // qbt driver's finger-event stamp). This used /proc/uptime = BOOTTIME,
-            // which runs ahead of MONOTONIC by all time spent suspended.
-            ic[168..176].copy_from_slice(&mono_ms().to_le_bytes());
-            ic[4..8].copy_from_slice(&2u32.to_le_bytes());
-            let (i2, r2) = q.lock().unwrap().send_raw(&ic, 0x8000);
-            ic[4..8].copy_from_slice(&1u32.to_le_bytes());
-            let (mut i1, mut r1) = (-402, Vec::new());
-            for _ in 0..100 {
-                let (st, rr) = q.lock().unwrap().send_raw(&ic, 0x8000);
-                i1 = st;
-                r1 = rr;
-                if st != -402 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            // identifyCaptureVer (libqfp-service.so): @4 is the COMMAND VERSION. v2 carries
+            // qfp_touchinfo[2] @0x88 (x, y, touch time); v1 has no touch info at all. The
+            // HAL sends ONE request at its version and only falls back on -402 (version
+            // unsupported). We used to follow every v2 capture with a v1 capture — a
+            // second, touch-less capture whose LOW_COVERAGE / FALSE_TOUCH / -1 verdicts
+            // were noise and, worse, counted towards IDENT_FAILS. Every SUCCESS seen on
+            // device came from the v2 request.
+            let capture = |ver: u32| -> (i32, Vec<u8>) {
+                let mut ic = unhex(ENROLL_INIT_12C);
+                ic[4..8].copy_from_slice(&ver.to_le_bytes());
+                ic[148..152].copy_from_slice(&(x as u32).to_le_bytes());
+                ic[152..156].copy_from_slice(&(y as u32).to_le_bytes());
+                // qfp_touchinfo[0]+32 = u64 touch time, CLOCK_MONOTONIC ms (stock
+                // QfpThread::getTimeMs and the qbt finger-event clock)
+                ic[168..176].copy_from_slice(&mono_ms().to_le_bytes());
+                q.lock().unwrap().send_raw(&ic, 0x8000)
+            };
+            let verdict = |r: &[u8]| -> i32 {
+                if r.len() >= 12 { i32::from_le_bytes([r[8], r[9], r[10], r[11]]) } else { 0 }
+            };
+            // the frame is only taken under a wakelock, like the HAL's per-capture
+            // QBT_ACQUIRE/RELEASE_WAKELOCK
+            if let Some(qb) = qbt.as_ref() { qb.acquire_wakelock(5000); }
+            let (mut st, mut r) = capture(2);
+            if st == -402 {
+                // TA without v2: fall back exactly once, as the HAL does
+                let (s1, r1) = capture(1);
+                st = s1;
+                r = r1;
+                println!("       0x12c v2 unsupported (-402) -> v1 st={st}");
             }
-            let nz2 = r2.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-            let nz1 = r1.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-            println!("r{round:4} IDENT ({x},{y}) 0x12c s2={i2} [{nz2}B]={}", hex(&r2[..nz2.min(48)]));
-            println!("       0x12c s1={i1} [{nz1}B]");
+            // HOLD_FINGER_ON_SENSOR (-16): the finger is still settling; take a fresh frame
+            // while it stays down rather than giving up on the press
+            let hold_retries: u32 = std::env::var("IDENT_HOLD_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            let mut tries = 0;
+            while st == 0 && verdict(&r) == -16 && tries < hold_retries {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let (s2, r2) = capture(2);
+                st = s2;
+                r = r2;
+            }
+            if let Some(qb) = qbt.as_ref() { qb.release_wakelock(); }
+            let nz = r.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
+            println!("r{round:4} IDENT ({x},{y}) 0x12c st={st} [{nz}B]{}", if tries > 0 { format!(" after {tries} hold re-capture(s)") } else { String::new() });
             if std::env::var("IDENT_DUMP").is_ok() {
-                for o in (0..nz1).step_by(32) {
-                    let e = (o + 32).min(nz1);
-                    if r1[o..e].iter().any(|&b| b != 0) {
-                        println!("         @{o:3} {}", hex(&r1[o..e]));
+                for o in (0..nz).step_by(32) {
+                    let e = (o + 32).min(nz);
+                    if r[o..e].iter().any(|&b| b != 0) {
+                        println!("         @{o:3} {}", hex(&r[o..e]));
                     }
                 }
             }
-            // match_response = reply[8..400] (QfpCommand::identifyCaptureVer memcpy 0x188):
-            // @0 i32 status (QfpThreadService status map: 1 SUCCESS, -1 FAILURE = no
-            // match, -3 LOW_COVERAGE, -16 HOLD_FINGER_ON_SENSOR, -100 FALSE_TOUCH ...),
-            // @4 enrollee char[37], @41 finger id char[16]. Device-verified 2026-12-13:
-            // enrolled finger "13" -> status 1 / "0" / "13", 1008 B reply (auth token).
-            let mut matched: Option<(String, String)> = None;
-            for (tag, r) in [("s2", &r2), ("s1", &r1)] {
-                if r.len() < 12 { continue; }
-                let st = i32::from_le_bytes([r[8], r[9], r[10], r[11]]);
-                let cstr = |a: usize, n: usize| -> String {
-                    r.get(a..(a + n).min(r.len())).unwrap_or(&[]).iter().take_while(|&&c| c != 0).map(|&c| c as char).collect()
-                };
-                let (user, finger) = (cstr(12, 37), cstr(49, 16));
-                println!("       {tag}: {} (status {st}){}", qfp_status_name(st),
-                    if st == 1 { format!(" user={user:?} finger={finger:?}") } else { String::new() });
-                if st == 1 && matched.is_none() { matched = Some((user, finger)); }
-            }
-            let st1 = if r1.len() >= 12 { i32::from_le_bytes([r1[8], r1[9], r1[10], r1[11]]) } else { 0 };
-            if st1 == -1 && matched.is_none() {
+            // match_response = reply[8..400] (identifyCaptureVer memcpy 0x188): @0 i32
+            // status (1 SUCCESS, -1 FAILURE = no match, -3 LOW_COVERAGE,
+            // -16 HOLD_FINGER_ON_SENSOR, -100 FALSE_TOUCH ...), @4 enrollee char[37],
+            // @41 finger id char[16].
+            let v = verdict(&r);
+            let cstr = |a: usize, n: usize| -> String {
+                r.get(a..(a + n).min(r.len())).unwrap_or(&[]).iter().take_while(|&&c| c != 0).map(|&c| c as char).collect()
+            };
+            let (user, finger) = (cstr(12, 37), cstr(49, 16));
+            println!("       verdict: {} (status {v}){}", qfp_status_name(v),
+                if v == 1 { format!(" user={user:?} finger={finger:?}") } else { String::new() });
+            if v == -1 {
                 ident_fails += 1;
-            }
-            if let Some((user, finger)) = matched {
-                println!("\n*** MATCH: user {user:?} finger {finger:?} ***");
-                if std::env::var("IDENT_CONTINUE").is_err() {
-                    // exit status is the verdict: 0 = matched (usable by a PAM/unlock
-                    // wrapper), 1 = gave up without a match
-                    std::process::exit(0);
-                }
             }
             ident_n += 1;
             let ident_max: u32 = std::env::var("IDENT_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
             // IDENT_FAILS=n: give up after n definitive no-match verdicts (-1), not
             // counting frames that never reached the matcher (low coverage etc.)
             let fails_max: u32 = std::env::var("IDENT_FAILS").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
-            if ident_n >= ident_max || ident_fails >= fails_max {
+            let done = if v == 1 {
+                println!("\n*** MATCH: user {user:?} finger {finger:?} ***");
+                std::env::var("IDENT_CONTINUE").is_err()
+            } else if ident_n >= ident_max || ident_fails >= fails_max {
                 println!("\n=== IDENTIFY: {ident_n} frames captured ===");
-                break;
+                println!("=== IDENTIFY done: no match ===");
+                true
+            } else {
+                false
+            };
+            if done {
+                if !serve {
+                    // exit status is the verdict: 0 = matched, 1 = no match
+                    std::process::exit(if v == 1 { 0 } else { 1 });
+                }
+                // SERVE: keep the TA session and wait for the next request
+                if !serve_wait(&qbt) {
+                    std::process::exit(0);
+                }
+                ident_n = 0;
+                ident_fails = 0;
+                round = 0;
+                println!("== CAPTURE LOOP: press+lift your finger (identify, serve mode) ==");
             }
             continue;
         }
@@ -2169,4 +2231,39 @@ fn mono_ms() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
+/// Non-blocking: is a line (or EOF) waiting on stdin?
+fn stdin_line_ready() -> bool {
+    let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
+}
+
+/// SERVE mode idle: the TA session stays open, nothing is captured and no wakelock
+/// is held (the AP may suspend). Blocks until the bridge sends the next request.
+/// Returns true for AUTH (resume identifying), false for QUIT / EOF.
+fn serve_wait(qbt: &Option<qbt::Qbt>) -> bool {
+    CAPTURING.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(qb) = qbt.as_ref() {
+        qb.release_wakelock();
+    }
+    println!("IDENT IDLE");
+    loop {
+        let mut l = String::new();
+        match std::io::stdin().read_line(&mut l) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
+        }
+        match l.trim() {
+            "AUTH" => break,
+            "QUIT" => return false,
+            _ => continue, // a CANCEL that raced the verdict: already idle
+        }
+    }
+    // drop finger events queued while idle, so a stale press cannot start a capture
+    if let Some(qb) = qbt.as_ref() {
+        while let Ok(Some(_)) = qb.poll_event(0) {}
+    }
+    CAPTURING.store(true, std::sync::atomic::Ordering::Relaxed);
+    true
 }

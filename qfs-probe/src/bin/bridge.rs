@@ -58,13 +58,17 @@ impl Config {
     }
 
     fn tool(&self, envs: &[(&str, String)]) -> io::Result<Child> {
+        self.tool_io(envs, false)
+    }
+
+    fn tool_io(&self, envs: &[(&str, String)], piped_stdin: bool) -> io::Result<Child> {
         let mut cmd = Command::new(self.dir.join("enroll"));
         cmd.current_dir(&self.dir)
             .env("REPLAY_GAPCAP", "40")
             .env("RETRY_N", "1")
             .env("ASYNC_CAP", "1")
             .env("CBGE_WAIT", "2")
-            .stdin(Stdio::null())
+            .stdin(if piped_stdin { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         for (k, v) in envs {
@@ -193,6 +197,155 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The identify tool kept alive between AUTH requests (IDENT_SERVE=1): it holds the
+/// qfs.app session, so a new AUTH costs one stdin line instead of a ~10 s session
+/// bring-up and preamble replay. Idle, it captures nothing and holds no wakelock.
+struct Warm {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    lines: BufReader<std::process::ChildStdout>,
+    fd: i32,
+}
+
+/// Stop the warm identify tool (qfs.app takes one client: enroll/list/delete need it).
+fn warm_quit(warm: &mut Option<Warm>) {
+    if let Some(mut w) = warm.take() {
+        let _ = writeln!(w.stdin, "QUIT");
+        for _ in 0..30 {
+            if let Ok(Some(_)) = w.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        terminate(&mut w.child);
+    }
+}
+
+/// AUTH on the warm tool (spawned on first use). Ok(false) when the client went away.
+fn run_auth(cfg: &Config, client: &mut Client, warm: &mut Option<Warm>) -> io::Result<bool> {
+    // reuse the warm tool if it is still alive and takes the request
+    let mut reused = false;
+    if let Some(w) = warm.as_mut() {
+        if matches!(w.child.try_wait(), Ok(None)) && writeln!(w.stdin, "AUTH").is_ok() {
+            reused = true;
+        }
+    }
+    if !reused {
+        warm_quit(warm);
+        let envs: Vec<(&str, String)> = vec![
+            ("REPLAY_SEQ", cfg.identify_seq.clone()),
+            ("IDENTIFY", "1".into()),
+            ("IDENT_SERVE", "1".into()),
+            ("IDENT_FAILS", env_or("KOMODO_FP_IDENT_FAILS", "2")),
+            ("IDENT_FRAMES", "100000".into()),
+            ("FRAMES", "100000000".into()),
+        ];
+        let mut child = match cfg.tool_io(&envs, true) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("bridge: cannot start enroll tool: {e}");
+                client.reply(&format!("ERROR {ERR_UNABLE_TO_PROCESS}"))?;
+                return Ok(true);
+            }
+        };
+        let stdin = child.stdin.take().expect("piped stdin");
+        let out = child.stdout.take().expect("piped stdout");
+        let fd = out.as_raw_fd();
+        *warm = Some(Warm { child, stdin, lines: BufReader::new(out), fd });
+        eprintln!("bridge: started a warm identify session");
+    } else {
+        eprintln!("bridge: AUTH on the warm identify session");
+    }
+    let op = Op::Auth;
+    let mut state = OpState::default();
+    let mut cancel_at: Option<std::time::Instant> = None;
+    let mut hung_up = false;
+    loop {
+        let w = warm.as_mut().expect("warm tool");
+        while let Some(cmd) = client.take_line() {
+            eprintln!("bridge: -> {cmd} (during operation)");
+            if cmd == "CANCEL" && cancel_at.is_none() {
+                let _ = writeln!(w.stdin, "CANCEL");
+                cancel_at = Some(std::time::Instant::now());
+            } else if cmd != "CANCEL" {
+                client.reply(&format!("ERROR {ERR_UNABLE_TO_PROCESS}"))?;
+            }
+        }
+        if let Some(t) = cancel_at {
+            if t.elapsed() > Duration::from_secs(5) {
+                eprintln!("bridge: warm tool did not acknowledge CANCEL, stopping it");
+                terminate(&mut w.child);
+                *warm = None;
+                if hung_up {
+                    return Ok(false);
+                }
+                client.reply(&format!("ERROR {ERR_CANCELED}"))?;
+                return Ok(true);
+            }
+        }
+        let cfd = if hung_up { -1 } else { client.stream.as_raw_fd() };
+        let (cin, oin) = poll2(cfd, w.fd, 200);
+        if cin && !client.fill()? {
+            eprintln!("bridge: client hung up mid-AUTH, cancelling the attempt");
+            hung_up = true;
+            if cancel_at.is_none() {
+                let _ = writeln!(w.stdin, "CANCEL");
+                cancel_at = Some(std::time::Instant::now());
+            }
+        }
+        if !oin {
+            continue;
+        }
+        let mut idle = false;
+        let mut eof = false;
+        loop {
+            let mut line = String::new();
+            match w.lines.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    eof = true;
+                    break;
+                }
+                Ok(_) => {
+                    let line = line.trim_end();
+                    eprintln!("tool: {line}");
+                    if line == "IDENT IDLE" {
+                        idle = true;
+                        break;
+                    } else if line.starts_with("=== IDENTIFY done: no match") {
+                        state.done = Some("NOMATCH".into());
+                    } else if line == "IDENT CANCELLED" {
+                        state.done = Some(format!("ERROR {ERR_CANCELED}"));
+                    } else if let Some(reply) = translate(&op, line, &mut state) {
+                        if !hung_up && cancel_at.is_none() {
+                            client.reply(&reply)?;
+                        }
+                    }
+                }
+            }
+            if w.lines.buffer().is_empty() {
+                break;
+            }
+        }
+        if eof {
+            let _ = w.child.wait();
+            *warm = None;
+            eprintln!("bridge: warm identify tool exited");
+        }
+        if idle || eof {
+            if hung_up {
+                return Ok(false);
+            }
+            let reply = match (state.done, cancel_at) {
+                (_, Some(_)) => format!("ERROR {ERR_CANCELED}"),
+                (Some(done), None) => done,
+                (None, None) => format!("ERROR {ERR_UNABLE_TO_PROCESS}"),
+            };
+            client.reply(&reply)?;
+            return Ok(true);
+        }
+    }
+}
+
 /// Run one request to completion. Ok(false) when the client went away.
 fn run(cfg: &Config, client: &mut Client, op: Op) -> io::Result<bool> {
     let envs: Vec<(&str, String)> = match &op {
@@ -290,7 +443,7 @@ fn run(cfg: &Config, client: &mut Client, op: Op) -> io::Result<bool> {
     Ok(true)
 }
 
-fn serve(cfg: &Config, stream: UnixStream) -> io::Result<()> {
+fn serve(cfg: &Config, stream: UnixStream, warm: &mut Option<Warm>) -> io::Result<()> {
     stream.set_nonblocking(true)?;
     let mut client = Client { stream, buf: Vec::new() };
     client.reply(&format!("READY {}", cfg.sensor))?;
@@ -322,7 +475,13 @@ fn serve(cfg: &Config, stream: UnixStream) -> io::Result<()> {
                 continue;
             }
         };
-        if !run(cfg, &mut client, op)? {
+        let alive = if matches!(op, Op::Auth) {
+            run_auth(cfg, &mut client, warm)?
+        } else {
+            warm_quit(warm);
+            run(cfg, &mut client, op)?
+        };
+        if !alive {
             return Ok(());
         }
     }
@@ -342,10 +501,11 @@ fn main() -> io::Result<()> {
     if !Path::new(&cfg.dir.join("enroll")).exists() {
         eprintln!("bridge: WARNING enroll tool missing");
     }
+    let mut warm: Option<Warm> = None;
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
-                if let Err(e) = serve(&cfg, stream) {
+                if let Err(e) = serve(&cfg, stream, &mut warm) {
                     eprintln!("bridge: client error: {e}");
                 }
             }

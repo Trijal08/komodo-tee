@@ -208,8 +208,8 @@ fn cid(c: &C) -> u32 {
     u32::from_le_bytes(unhex(c.d)[0..4].try_into().unwrap())
 }
 
-/// AOC under-display-FPS clock bring-up, exactly like the HAL does at startup:
-/// write the clock source (DISP=1), then READ both osc+disp freqs. The reads
+/// AOC under-display-FPS clock-source write (experiment only, see below):
+/// write the clock source (1 = SOURCE_OSC, 2 = SOURCE_DISP), then READ both osc+disp freqs. The reads
 /// are not cosmetic - each issues an AOC CMD_UDFPS_GET_CLOCK_FREQUENCY on the
 /// control queue, which makes the AOC actually measure/stabilise the sensor
 /// clock. Without a clock the ultrasonic sensor never runs and the TA framework
@@ -221,6 +221,12 @@ fn aoc_udfps_clock_setup() {
     // up and WEDGES the queue after ~5 runs (then every write EAGAINs). The chroot sets
     // it ONCE per boot. Mirror that: a /tmp marker (cleared on cold boot) means the
     // transducer clock is already on this boot -> skip the re-set, keep the AOC healthy.
+    // OFF by default: stock never writes this node in normal operation, and selecting
+    // the oscillator source makes the AOC time out configuring the transducer TDM and
+    // wedge (audio, sensors, gestures die). UDFPS_SET_CLOCK=1 re-enables it.
+    if std::env::var("UDFPS_SET_CLOCK").is_err() {
+        return;
+    }
     let marker = "/tmp/.aoc-udfps-clock-set";
     if std::path::Path::new(marker).exists() && std::env::var("FORCE_CLK_SET").is_err() {
         println!("AOC udfps: transducer clock already set this boot (skipping re-set)");

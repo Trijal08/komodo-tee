@@ -13,9 +13,11 @@ const APPLOADER_RESP_BIT: u32 = 1;
 const QFS_PORT: &str = "com.android.trusty.qfs";
 
 fn main() {
+    // qfs.app: argv[1], else $QFS_APP, else the firmware-google-<dev>-fp location.
     let path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "/usr/lib/komodo-fp/root/vendor/firmware/qfs.app".into());
+        .or_else(|| std::env::var("QFS_APP").ok())
+        .unwrap_or_else(|| "/usr/lib/firmware/qfs.app".into());
     let pkg = std::fs::read(&path).expect("read app package");
     println!("package {path} = {} bytes", pkg.len());
 

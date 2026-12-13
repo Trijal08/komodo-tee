@@ -979,7 +979,7 @@ fn main() {
     // Finger ID minted by enrollBegin (0x12d.2 resp: ASCII id at @12, e.g. "169"). Each
     // 0x12d.2 poll mints a fresh incrementing id; the template is recorded under the
     // LAST one minted before the captures (most likely binding). Persisted on commit to
-    // $KOMODO_FP_STATE/enrolled-fingers so MGR=delete:<id> has something to target.
+    // $QBT_UDFPS_STATE/enrolled-fingers so MGR=delete:<id> has something to target.
     let mut minted_finger: Option<String> = None;
     // ### BRING-UP: computed by bringup.rs (the stock HAL's QfpCommand requests with
     // live timestamps / wall clock and real poll loops). REPLAY_SEQ=<file> instead

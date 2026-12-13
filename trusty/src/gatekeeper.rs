@@ -7,7 +7,8 @@
 //! persisted in the stack's own state directory, and mints HATs from it.
 //!
 //! Nothing is hardcoded to a particular device or to the old chroot:
-//!   * state dir: `$KOMODO_FP_STATE`, default `/var/lib/komodo-fp-native`
+//!   * state dir: `$QBT_UDFPS_STATE`, default `/var/lib/qbt-udfps` (moved there
+//!     from `/var/lib/komodo-fp-native`, the old package's dir, on first use)
 //!   * user_id:   whatever the record holds; for a fresh record `$FP_UID` or the
 //!     least-numbered non-reserved id (never 0 — see SAFETY)
 //!   * secret:    32 random bytes generated when the credential is first
@@ -41,7 +42,9 @@ const GK_RESP_BIT: u32 = 1;
 /// Gatekeeper user_ids that must never be used (0 = primary Android user).
 pub const RESERVED_UIDS: &[u32] = &[0];
 
-const DEFAULT_STATE_DIR: &str = "/var/lib/komodo-fp-native";
+const DEFAULT_STATE_DIR: &str = "/var/lib/qbt-udfps";
+/// Where the komodo-fp-native package kept the same files; migrated on first use.
+const OLD_STATE_DIR: &str = "/var/lib/komodo-fp-native";
 const CRED_FILE: &str = "gatekeeper.cred";
 const CRED_MAGIC: &[u8; 4] = b"KFGK";
 const CRED_VERSION: u32 = 1;
@@ -61,11 +64,21 @@ pub struct Credential {
     pub origin: &'static str,
 }
 
-/// The state directory (`$KOMODO_FP_STATE` or the default).
+/// The state directory (`$QBT_UDFPS_STATE` or the default). The first time the
+/// default is used and it does not exist yet, the old package's directory is moved
+/// into place, so an existing credential (and the fingerprints bound to it) is kept.
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("KOMODO_FP_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR))
+    if let Some(d) = std::env::var_os("QBT_UDFPS_STATE") {
+        return PathBuf::from(d);
+    }
+    let dir = PathBuf::from(DEFAULT_STATE_DIR);
+    if !dir.exists() && std::path::Path::new(OLD_STATE_DIR).is_dir() {
+        match fs::rename(OLD_STATE_DIR, &dir) {
+            Ok(()) => eprintln!("gk: moved {OLD_STATE_DIR} -> {DEFAULT_STATE_DIR}"),
+            Err(e) => eprintln!("gk: could not move {OLD_STATE_DIR} to {DEFAULT_STATE_DIR}: {e}"),
+        }
+    }
+    dir
 }
 
 fn cred_path() -> PathBuf {

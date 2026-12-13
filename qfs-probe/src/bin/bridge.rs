@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! komodo-fp-bridge: serves the fingerprint line protocol that tee-fprintd's
-//! komodo backend speaks (originally implemented by the chroot's
-//! omamobile-fp-bridge.c), on top of the native stack.
+//! qbt-udfps-bridge: serves the fingerprint line protocol that tee-fprintd's
+//! Qualcomm-ultrasonic backend speaks (originally implemented by the chroot's
+//! omamobile-fp-bridge.c), on /run/qbt-udfps/bridge.sock.
 //!
 //!   -> ENROLL | AUTH | LIST | DELETE <id> | CANCEL
 //!   <- READY <x> <y> <r>   on connect
@@ -9,10 +9,10 @@
 //!      MATCH <id> | NOMATCH | LIST [<id>...] | DELETED <id>
 //!      OK | ERROR <code>   (5: canceled, 2: unable to process)
 //!
-//! Each request runs the `enroll` tool (it owns the qfs.app session for
-//! its lifetime) and translates its output. qfs.app takes a single client, so
-//! requests are strictly sequential; CANCEL or a client hang-up terminates the
-//! running tool.
+//! Requests run the `qbt-udfps` tool, which owns the qfs.app session. qfs.app
+//! takes a single client, so requests are strictly sequential. AUTH keeps one tool
+//! alive between requests (a warm session); ENROLL / LIST / DELETE stop it and run
+//! their own. CANCEL or a client hang-up abandons the running request.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -38,13 +38,20 @@ impl Config {
     fn load() -> Config {
         // the enroll tool computes its own TA bring-up (bringup.rs): nothing to point
         // it at besides its directory
-        let dir = PathBuf::from(env_or("KOMODO_FP_DIR", "/usr/lib/komodo-fp-native"));
+        let dir = PathBuf::from(env_or("QBT_UDFPS_DIR", "/usr/lib/qbt-udfps"));
         Config {
             dir,
             // only informational for tee-fprintd (it waits for READY, ignores the
             // values); centre of the UDFPS area in panel pixels as seen in captures
-            sensor: env_or("KOMODO_FP_SENSOR", "700 2280 100"),
+            sensor: env_or("QBT_UDFPS_SENSOR", "700 2280 100"),
         }
+    }
+
+    /// The enroll/identify/management tool: installed as `qbt-udfps`, `enroll` in a
+    /// source tree.
+    fn tool_path(&self) -> PathBuf {
+        let p = self.dir.join("qbt-udfps");
+        if p.exists() { p } else { self.dir.join("enroll") }
     }
 
     fn tool(&self, envs: &[(&str, String)]) -> io::Result<Child> {
@@ -52,7 +59,7 @@ impl Config {
     }
 
     fn tool_io(&self, envs: &[(&str, String)], piped_stdin: bool) -> io::Result<Child> {
-        let mut cmd = Command::new(self.dir.join("enroll"));
+        let mut cmd = Command::new(self.tool_path());
         cmd.current_dir(&self.dir)
             .env("RETRY_N", "1")
             .env("ASYNC_CAP", "1")
@@ -224,7 +231,7 @@ fn run_auth(cfg: &Config, client: &mut Client, warm: &mut Option<Warm>) -> io::R
         let envs: Vec<(&str, String)> = vec![
             ("IDENTIFY", "1".into()),
             ("IDENT_SERVE", "1".into()),
-            ("IDENT_FAILS", env_or("KOMODO_FP_IDENT_FAILS", "2")),
+            ("IDENT_FAILS", env_or("QBT_UDFPS_IDENT_FAILS", "2")),
             ("IDENT_FRAMES", "100000".into()),
             ("FRAMES", "100000000".into()),
         ];
@@ -340,7 +347,7 @@ fn run(cfg: &Config, client: &mut Client, op: Op) -> io::Result<bool> {
         Op::Enroll => vec![("FRAMES", "100000".into())],
         Op::Auth => vec![
             ("IDENTIFY", "1".into()),
-            ("IDENT_FAILS", env_or("KOMODO_FP_IDENT_FAILS", "2")),
+            ("IDENT_FAILS", env_or("QBT_UDFPS_IDENT_FAILS", "2")),
             ("IDENT_FRAMES", "100000".into()),
             ("FRAMES", "100000".into()),
         ],
@@ -472,7 +479,7 @@ fn serve(cfg: &Config, stream: UnixStream, warm: &mut Option<Warm>) -> io::Resul
 
 fn main() -> io::Result<()> {
     let cfg = Config::load();
-    let sock = PathBuf::from(env_or("KOMODO_FP_BRIDGE_SOCK", "/run/komodo-fp/sock/bridge.sock"));
+    let sock = PathBuf::from(env_or("QBT_UDFPS_SOCK", "/run/qbt-udfps/bridge.sock"));
     if let Some(parent) = sock.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -480,8 +487,8 @@ fn main() -> io::Result<()> {
     let listener = UnixListener::bind(&sock)?;
     // tee-fprintd runs as root; nobody else may drive enrolment
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
-    eprintln!("bridge: listening on {} (tool {})", sock.display(), cfg.dir.join("enroll").display());
-    if !Path::new(&cfg.dir.join("enroll")).exists() {
+    eprintln!("bridge: listening on {} (tool {})", sock.display(), cfg.tool_path().display());
+    if !Path::new(&cfg.tool_path()).exists() {
         eprintln!("bridge: WARNING enroll tool missing");
     }
     let mut warm: Option<Warm> = None;

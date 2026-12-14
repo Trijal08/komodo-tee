@@ -1245,8 +1245,13 @@ fn main() {
                 }
                 let before = enrolled_fingers(&q, &user);
                 if !before.iter().any(|f| f == fid) {
-                    println!("MGR delete: finger {fid:?} not enrolled for {user:?} (have {before:?})");
-                    std::process::exit(1);
+                    // Already gone is what a delete wants: report it done,
+                    // and send the application nothing. Failing here left
+                    // the caller's record of the finger and the
+                    // application's out of step for good.
+                    println!("MGR delete: finger {fid:?} not enrolled for {user:?} (have {before:?}); nothing to do");
+                    println!("DELETED {fid}");
+                    return;
                 }
                 // deleteFinger 0x147 (QfpCommand::deleteFingerVer): 64 B,
                 // [cmd][phase][enrollee char[37] @8][finger char[16] @45]
